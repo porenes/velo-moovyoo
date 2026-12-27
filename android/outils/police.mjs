@@ -1,0 +1,26 @@
+// woff2 -> ttf, car Android 4 ne lit pas le woff2. node police.mjs entree.woff2 sortie.ttf
+import zlib from 'node:zlib'; import fs from 'node:fs';
+const d = fs.readFileSync(process.argv[2]), n = d.readUInt16BE(12), K = ['cmap', 'head', 'hhea', 'hmtx', 'maxp', 'name', 'OS/2', 'post', 'cvt ', 'fpgm', 'glyf', 'loca', 'prep', 'CFF ', 'VORG', 'EBDT', 'EBLC', 'gasp', 'hdmx', 'kern', 'LTSH', 'PCLT', 'VDMX', 'vhea', 'vmtx', 'BASE', 'GDEF', 'GPOS', 'GSUB', 'EBSC', 'JSTF', 'MATH', 'CBDT', 'CBLC', 'COLR', 'CPAL', 'SVG ', 'sbix', 'acnt', 'avar', 'bdat', 'bloc', 'bsln', 'cvar', 'fdsc', 'feat', 'fmtx', 'fvar', 'gvar', 'hsty', 'just', 'lcar', 'mort', 'morx', 'opbd', 'prop', 'trak', 'Zapf', 'Silf', 'Glat', 'Gloc', 'Feat', 'Sill'];
+let p = 48; const b128 = () => { let r = 0; for (;;) { const x = d[p++]; r = r * 128 + (x & 127); if (x < 128) return r; } }, T = [];
+for (let i = 0; i < n; i++) { const f = d[p++], tag = (f & 63) === 63 ? d.toString('latin1', p, p += 4) : K[f & 63], o = b128(), tr = /glyf|loca/.test(tag) ? f >> 6 !== 3 : f >> 6; T.push({ tag, len: tr ? b128() : o, tr }); }
+const raw = zlib.brotliDecompressSync(d.subarray(p, p + d.readUInt32BE(20))); let q = 0; for (const t of T) { t.data = raw.subarray(q, q += t.len); }
+const g = T.find(t => t.tag === 'glyf'), l = T.find(t => t.tag === 'loca'), head = Buffer.from(T.find(t => t.tag === 'head').data);
+if (g.tr) {
+  const z = g.data, N = z.readUInt16BE(4), sz = Array.from({ length: 7 }, (_, i) => z.readUInt32BE(8 + 4 * i)); let o = 36; const at = sz.map(s => { const a = o; o += s; return a; }), [C, P, F, G, M, B, I] = [0, 1, 2, 3, 4, 5, 6], bb = B, bbData = at[bb] + 4 * Math.ceil(N / 32); let bp = bbData; const c = [...at], u8 = k => z[c[k]++], i16 = k => { const v = z.readInt16BE(c[k]); c[k] += 2; return v; }, w16 = v => [v >> 8 & 255, v & 255], u255 = k => { const x = u8(k); return x === 253 ? (c[k] += 2, z.readUInt16BE(c[k] - 2)) : x === 255 ? u8(k) + 253 : x === 254 ? u8(k) + 506 : x; };
+  const out = [], loca = [0]; let pos = 0;
+  for (let i = 0; i < N; i++) {
+    const nc = i16(C), has = z[at[bb] + (i >> 3)] >> (7 - (i & 7)) & 1; let e = []; const box = () => { const x = [...z.subarray(bp, bp + 8)]; bp += 8; return x; };
+    if (nc === -1 || nc === 65535) { e = [255, 255, ...box()]; let f, ins = false; do { f = z.readUInt16BE(c[M]); const L = 4 + (f & 1 ? 4 : 2) + (f & 8 ? 2 : f & 64 ? 4 : f & 128 ? 8 : 0); e.push(...z.subarray(c[M], c[M] + L)); c[M] += L; ins ||= f & 256; } while (f & 32); if (ins) { const k = u255(G); e.push(...w16(k), ...z.subarray(c[I], c[I] + k)); c[I] += k; } }
+    else if (nc > 0) {
+      const ends = []; let t = 0; for (let k = 0; k < nc; k++) { t += u255(P); ends.push(t - 1); } let x = 0, y = 0, X = [], Y = [], on = [], X0 = 1e5, X1 = -1e5, Y0 = 1e5, Y1 = -1e5; const s = (f, v) => f & 1 ? v : -v;
+      for (let k = 0; k < t; k++) { let f = u8(F); on.push(f < 128 ? 1 : 0); f &= 127; let dx, dy; const r = u8(G); if (f < 10) { dx = 0; dy = s(f, ((f & 14) << 7) + r); } else if (f < 20) { dx = s(f, ((f - 10 & 14) << 7) + r); dy = 0; } else if (f < 84) { const a = f - 20; dx = s(f, 1 + (a & 48) + (r >> 4)); dy = s(f >> 1, 1 + ((a & 12) << 2) + (r & 15)); } else if (f < 120) { const a = f - 84, r2 = u8(G); dx = s(f, 1 + (a / 12 | 0) * 256 + r); dy = s(f >> 1, 1 + (a % 12 >> 2) * 256 + r2); } else if (f < 124) { const r2 = u8(G), r3 = u8(G); dx = s(f, (r << 4) + (r2 >> 4)); dy = s(f >> 1, ((r2 & 15) << 8) + r3); } else { const r2 = u8(G), r3 = u8(G), r4 = u8(G); dx = s(f, (r << 8) + r2); dy = s(f >> 1, (r3 << 8) + r4); } x += dx; y += dy; X.push(dx); Y.push(dy); X0 = Math.min(X0, x); X1 = Math.max(X1, x); Y0 = Math.min(Y0, y); Y1 = Math.max(Y1, y); }
+      const k = u255(G); e = [...w16(nc), ...(has ? box() : [X0, Y0, X1, Y1].flatMap(w16)), ...ends.flatMap(w16), ...w16(k), ...z.subarray(c[I], c[I] + k)]; c[I] += k; e.push(...on, ...X.flatMap(w16), ...Y.flatMap(w16));
+    }
+    while (e.length & 3) e.push(0); out.push(Buffer.from(e)); pos += e.length; loca.push(pos);
+  }
+  g.data = Buffer.concat(out); l.data = Buffer.alloc(loca.length * 4); loca.forEach((v, i) => l.data.writeUInt32BE(v, i * 4)); head.writeInt16BE(1, 50);
+}
+head.writeUInt32BE(0, 8); T.find(t => t.tag === 'head').data = head; T.sort((a, b) => a.tag < b.tag ? -1 : 1);
+const sum = b => { let s = 0; for (let i = 0; i < b.length; i += 4) s = (s + ((b[i] << 24 | (b[i + 1] || 0) << 16 | (b[i + 2] || 0) << 8 | (b[i + 3] || 0)) >>> 0)) >>> 0; return s; }, h = Buffer.alloc(12 + 16 * n); let e = 0; while (2 << e <= n) e++; h.writeUInt32BE(0x10000, 0); h.writeUInt16BE(n, 4); h.writeUInt16BE(16 << e, 6); h.writeUInt16BE(e, 8); h.writeUInt16BE(16 * n - (16 << e), 10);
+let off = h.length; const body = []; T.forEach((t, i) => { const pad = Buffer.concat([t.data, Buffer.alloc(-t.data.length & 3)]); h.write(t.tag, 12 + 16 * i, 'latin1'); h.writeUInt32BE(sum(pad), 16 + 16 * i); h.writeUInt32BE(off, 20 + 16 * i); h.writeUInt32BE(t.data.length, 24 + 16 * i); t.off = off; off += pad.length; body.push(pad); });
+const f = Buffer.concat([h, ...body]); f.writeUInt32BE((0xB1B0AFBA - sum(f)) >>> 0, T.find(t => t.tag === 'head').off + 8); fs.writeFileSync(process.argv[3], f); console.log(process.argv[3], f.length);

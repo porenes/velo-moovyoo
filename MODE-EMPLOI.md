@@ -21,3 +21,5 @@
 **Historique** : le calendrier montre les jours roulés. Toucher un jour ouvre la séance ; les flèches changent de mois. En dessous, les progrès des quatre dernières semaines.
 
 **Paysage** : pendant la séance, une route défile à ta vitesse. Toucher le paysage pour en changer. Dans Réglages, on peut choisir un paysage fixe, le voyage (un nouveau toutes les 5 minutes) ou aucun.
+
+**Sur la tablette.** Ouvre « Mon vélo », appuie sur « Connecter le vélo » et choisis-le. Un seul appareil à la fois peut parler au vélo : ferme l'appli du téléphone avant. Tes séances passent toutes seules du téléphone à la tablette et inversement, dès qu'il y a internet.
