@@ -15,3 +15,5 @@
 **Si le vélo ne répond pas** : Réglages, puis **Copier le rapport**, et l'envoyer par message.
 
 **Copie en ligne** : ouvrir une fois le lien personnel reçu. Ensuite, chaque séance est copiée toute seule. Sur un nouveau téléphone, rouvrir ce même lien redonne tout l'historique. Ne pas partager ce lien.
+
+**L'écran du vélo s'éteint ?** C'est courant quand une appli s'y connecte. Puissance, cadence et vitesse s'affichent alors dans l'appli, dès la connexion. Poser le téléphone sur le guidon.

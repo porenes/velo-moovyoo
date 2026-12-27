@@ -96,10 +96,15 @@ const statCells = a => `<div class="stats">${a.filter(x => x[1] != null).map(([l
 const rideName = r => byId(r.workout)?.name || 'Sortie libre';
 const rideItems = rs => `<ul class="list">${rs.map(r => `<li><a class="item" href="#bilan-${r.id}"><b>${esc(rideName(r))}</b><b>${clock(r.sum.secs)}</b><span>${date(r.start)}</span><span>${nf(r.sum.km, 1)} km${r.sum.avgW ? ` · ${r.sum.avgW} W` : ''}</span></a></li>`).join('')}</ul>`;
 
+// Tableau de bord hors séance : beaucoup de consoles s'éteignent dès qu'une appli s'y connecte.
+let seen = new Ride(null);
+const nowHtml = () => { const l = Date.now() - seen.last < 5000 ? seen.live : {}, v = (n, x, d = 0) => `<div><b>${nf(x, d)}</b><span>${n}</span></div>`; return v('watts', l.watts == null ? null : Math.round(l.watts)) + v('tours par minute', l.cadence == null ? null : Math.round(l.cadence)) + v('km/h', l.watts == null && l.cadence == null && l.speed == null ? null : seen.speed, 1) + (l.resistance != null ? v('résistance', l.resistance) : '') + (l.heart ? v('pouls', l.heart) : ''); };
+const showNow = () => { const e = $('#now'); if (e && !ride) e.innerHTML = nowHtml(); };
+setInterval(showNow, 1000);
 const pages = {
   accueil() {
     const s = suggest(rides), wk = weeks(rides, 1)[0], free = connected() || bikeState === 'lost';
-    view.innerHTML = `<section class="band hero"><div><div class="txt"><h1>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} minutes</h1><p>${s.why}</p>${profileSvg(s.workout)}
+    view.innerHTML = `${connected() ? `<section class="band now"><h2>En direct du vélo</h2><div class="stats" id="now">${nowHtml()}</div><p class="soft">${bikeState === 'silent' ? 'Le vélo est connecté mais n’envoie rien. Pédale quelques secondes ; si rien ne vient, va dans Réglages et copie le rapport.' : 'Si l’écran du vélo s’éteint, c’est normal : tout s’affiche ici. Appuie sur Commencer pour enregistrer.'}</p></section>` : ''}<section class="band hero"><div><div class="txt"><h1>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} minutes</h1><p>${s.why}</p>${profileSvg(s.workout)}
       <div class="row">${free ? '<button class="go" id="start">Commencer</button><button id="free">Rouler librement</button>' : `<button class="go" id="connect" ${bikeState === 'connecting' ? 'disabled' : ''}>Connecter le vélo</button>${DEMO ? '' : '<a class="btn" href="?demo">Voir la démo</a>'}`}</div><p class="state" id="state" role="status">${esc(stateText())}</p></div><div class="art">${borne(wk.min, profile.goal)}</div></div></section>
       ${!navigator.bluetooth && !DEMO ? `<section class="band" style="padding-bottom:0"><div class="note"><h3>Ce navigateur ne sait pas se connecter au vélo</h3><p>${/iPhone|iPad/.test(navigator.userAgent) ? 'Sur iPhone et iPad, installe l’appli gratuite Bluefy depuis l’App Store, puis ouvre cette même adresse dedans.' : 'Ouvre cette page avec Google Chrome ou Microsoft Edge, sur un téléphone Android ou un ordinateur.'}</p></div></section>` : ''}
       <section class="band"><h2>${rides.length ? 'Dernières séances' : 'Comment ça marche'}</h2>${rides.length ? rideItems([...rides].reverse().slice(0, 4)) : `<div class="two"><p><b>Avant de commencer.</b> Ferme Kinomap ou toute autre appli de vélo : la console ne parle qu’à une appli à la fois. Donne quelques coups de pédale pour l’allumer.</p><p><b>Ensuite.</b> Appuie sur « Connecter le vélo », choisis-le dans la liste, puis roule. L’appli enregistre tout et s’arrête toute seule quand tu ne pédales plus.</p></div>`}</section>`;
@@ -136,7 +141,7 @@ const pages = {
     $('#pf').onsubmit = e => e.preventDefault();
     $('#pf').onchange = async e => { const i = e.target; if (!i.checkValidity()) { i.reportValidity(); return; } await saveProfile({ [i.id]: i.type === 'checkbox' ? i.checked : +i.value || null, ...(i.id === 'ftp' ? { adj: 1 } : {}) }); toast('Enregistré', 1500); };
     $('#connect')?.addEventListener('click', connect); $('#off')?.addEventListener('click', () => { bike.close(); lastLog = bike.log; bike = null; route(); });
-    $('#hr').onclick = async () => { try { heartName = await connectHeart(h => { ride?.data({ heart: h }); }); route(); } catch (e) { if (e.name !== 'NotFoundError') toast('Ceinture introuvable. Mets-la sur toi, puis réessaie.'); } };
+    $('#hr').onclick = async () => { try { heartName = await connectHeart(h => { seen.data({ heart: h }); ride?.data({ heart: h }); }); route(); } catch (e) { if (e.name !== 'NotFoundError') toast('Ceinture introuvable. Mets-la sur toi, puis réessaie.'); } };
     $('#save').onclick = () => download(`mon-velo-${new Date().toLocaleDateString('sv')}.json`, JSON.stringify({ app: 'mon-velo', version: 1, profile, rides: rides.map(({ sum, ...r }) => r) }), 'application/json');
     $('#link')?.addEventListener('click', async () => { const l = `${location.origin}${location.pathname}#copie-${vault.key}`; try { await navigator.clipboard.writeText(l); toast('Lien copié. Garde-le dans un endroit sûr.'); } catch { ask(`<div class="stack"><h2>Lien de récupération</h2><p style="overflow-wrap:anywhere">${esc(l)}</p><button data-v="">Fermer</button></div>`); } });
     $('#load').onclick = () => $('#file').click();
@@ -180,9 +185,9 @@ async function detail(w) {
 // ---- Connexion
 async function connect() {
   if (!DEMO && !navigator.bluetooth) { toast('Ce navigateur ne gère pas le Bluetooth. Utilise Chrome ou Edge ; sur iPhone, Bluefy.'); return false; }
-  bike?.close(); let sim, dev;
+  bike?.close(); seen = new Ride(null); let sim, dev;
   if (DEMO) { sim = await import('./sim.js'); dev = sim.fakeFtms({ name: 'Vélo de démonstration' }); }
-  const b = bike = new Bike({ bluetooth: DEMO ? sim.chooser(dev) : navigator.bluetooth, onData: d => ride?.data(d), onState: s => { if (bike !== b || s === bikeState) return; bikeState = s; if (!ride && !dlg.open) route(); } });
+  const b = bike = new Bike({ bluetooth: DEMO ? sim.chooser(dev) : navigator.bluetooth, onData: d => { seen.data(d); ride ? ride.data(d) : showNow(); }, onState: s => { if (bike !== b || s === bikeState) return; bikeState = s; if (s === 'live') lock(); if (!ride && !dlg.open) route(); } });
   try {
     await b.choose();
     if (DEMO) { stopDemo?.(); const run = () => { stopDemo?.(); stopDemo = sim.demoRider(dev, () => ride?.step ? ride.step.level * profile.ftp * profile.adj : null, speed); }; run(); connect.rerun = run; }
@@ -197,8 +202,8 @@ async function connect() {
 // ---- En selle
 let audio; const beep = (f = 880, d = .12) => { if (!audio) return; const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = f; g.gain.value = .15; o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + d); };
 const speak = t => { if (!profile.voice || !globalThis.speechSynthesis || speed > 1) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'fr-FR'; speechSynthesis.speak(u); };
-const lock = async () => { try { wake = await navigator.wakeLock?.request('screen'); } catch { wake = null; } };
-document.addEventListener('visibilitychange', () => { if (ride && !document.hidden) lock(); if (document.hidden) draft(); });
+const lock = async () => { if (wake && !wake.released) return; try { wake = await navigator.wakeLock?.request('screen'); } catch { wake = null; } };
+document.addEventListener('visibilitychange', () => { if ((ride || bikeState === 'live') && !document.hidden) lock(); if (document.hidden) draft(); });
 const draft = () => { if (ride?.secs) store.set('draft', { start: ride.start, samples: ride.samples, workout: ride.workout?.id || null }); };
 addEventListener('beforeunload', e => { if (ride?.secs > 60) e.preventDefault(); });
 
@@ -221,7 +226,7 @@ function begin(workout, resumed) {
     } else { hint = show ? `${z.name}. ${z.say}.` : ''; const pc = Math.min(100, (w || 0) / profile.ftp / 1.5 * 100); g.firstChild.style.left = 0; g.firstChild.style.width = pc + '%'; g.firstChild.style.background = `var(--z${zoneOf((w || 0) / profile.ftp)})`; g.lastChild.style.left = pc + '%'; }
     const hot = profile.hrAlert && l.heart > profile.hrAlert; if (hot) { hint = `Pouls à ${l.heart} : lève le pied`; if (Date.now() - alertAt > 30000) { alertAt = Date.now(); beep(440, .5); speak('Pouls élevé, lève le pied'); } }
     $('#hint').textContent = hint;
-    $('#six').innerHTML = [[w != null ? 'tr/min' : null, l.cadence, s ? `vise ${s.step[3]}` : ''], ['pouls', l.heart], [s ? null : 'km/h', ride.speed, '', 1], ['km', ride.km, '', 2], ['kcal', w != null ? ride.kj : null], ['résistance', l.resistance], [s || !ride.workout ? null : 'durée', clock(ride.secs)], [s ? 'durée' : null, clock(ride.secs)]].filter(x => x[0] && x[1] != null).map(([n, v, x, d]) => `<div><b>${typeof v === 'number' ? nf(v, d || 0) : v}</b><span>${n}${x ? `, ${x}` : ''}</span></div>`).join('');
+    $('#six').innerHTML = [[w != null ? 'tr/min' : null, l.cadence, s ? `vise ${s.step[3]}` : ''], ['km/h', ride.speed, '', 1], ['pouls', l.heart], [ride.workout ? 'durée' : null, clock(ride.secs)], ['km', ride.km, '', 2], ['résistance', l.resistance], ['kcal', w != null ? ride.kj : null]].filter(x => x[0] && x[1] != null).slice(0, 6).map(([n, v, x, d]) => `<div><b>${typeof v === 'number' ? nf(v, d || 0) : v}</b><span>${n}${x ? `, ${x}` : ''}</span></div>`).join('');
     if (ride.workout) $('#strip').innerHTML = profileSvg(ride.workout, ride.secs);
   };
   const loop = () => {
