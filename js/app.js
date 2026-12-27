@@ -5,6 +5,8 @@ import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks, monday, dayKey, spa
 import { WORKOUTS, byId, stepAt, target, suggest, adapt } from './workouts.js';
 import { tcx, csv, readBackup } from './export.js';
 import { Vault, sync, readKey } from './sync.js';
+import { Scene, SCENES, sceneAt } from './scene.js';
+import { Route3D } from './route3d.js';
 
 const $ = s => document.querySelector(s), view = $('#view'), live = $('#live'), dlg = $('#dlg');
 const DEMO = new URLSearchParams(location.search).has('demo');
@@ -14,7 +16,7 @@ const clock = s => { s = Math.max(0, Math.round(s)); const h = s / 3600 | 0, m =
 const date = (t, o = { weekday: 'long', day: 'numeric', month: 'long' }) => new Date(t).toLocaleDateString('fr-FR', o);
 const FEEL = ['', 'Très facile', 'Facile', 'Juste bien', 'Dur', 'Très dur'];
 const store = new Store(DEMO ? 'mon-velo-demo' : 'mon-velo');
-let rides = [], profile = { ftp: 110, adj: 1, goal: 150, voice: true }, bike = null, bikeState = 'off', heartName = null, ride = null, install = null, wake = null, timer = null, speed = 1, stopDemo = null, lastLog = [];
+let rides = [], profile = { ftp: 110, adj: 1, goal: 150, voice: true, scene: 'voyage' }, bike = null, bikeState = 'off', heartName = null, ride = null, install = null, wake = null, timer = null, speed = 1, stopDemo = null, lastLog = [];
 
 const toast = (m, ms = 5000, act) => { $('#toast').textContent = m; if (act) { const b = document.createElement('button'); b.textContent = act[0]; b.onclick = () => { $('#toast').textContent = ''; act[1](); }; $('#toast').append(b); } clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', ms); };
 const saveProfile = async p => { profile = { ...profile, ...p, at: Date.now() }; await store.set('profile', profile); backup(); };
@@ -160,13 +162,14 @@ const pages = {
       <label>Année de naissance<input id="birth" type="number" inputmode="numeric" min="1920" max="2015" value="${profile.birth || ''}"><small>Sert à estimer le pouls maximal.</small></label>
       <label>Objectif de la semaine, en minutes<input id="goal" type="number" inputmode="numeric" min="20" max="1500" required value="${profile.goal}"><small>L’OMS conseille au moins 150 minutes d’effort modéré.</small></label>
       <label>Alerte de pouls<input id="hrAlert" type="number" inputmode="numeric" min="80" max="220" value="${profile.hrAlert || ''}"><small>L’appli prévient au-dessus. À fixer avec le médecin.</small></label>
-      <label class="check"><input id="voice" type="checkbox" ${profile.voice ? 'checked' : ''}>Annoncer les étapes à voix haute</label></div>
+      <label class="check"><input id="voice" type="checkbox" ${profile.voice ? 'checked' : ''}>Annoncer les étapes à voix haute</label>
+      <label>Paysage pendant la séance<select id="scene">${[['voyage', 'Voyage : change toutes les 5 minutes'], ...SCENES, ['aucun', 'Aucun, chiffres seulement']].map(([v, n]) => `<option value="${v}" ${profile.scene === v ? 'selected' : ''}>${n}</option>`).join('')}</select><small>Pendant la séance, touche le paysage pour en changer.</small></label></div>
       <details><summary>Réglages avancés</summary><div class="form">
       <label>Puissance de référence, en watts<input id="ftp" type="number" inputmode="numeric" min="40" max="500" required value="${profile.ftp}"><small>Ce que tu pourrais tenir environ une heure. Toutes les cibles en dépendent.</small></label>
       <label>Pouls maximal<input id="hrMax" type="number" inputmode="numeric" min="90" max="220" value="${profile.hrMax || ''}" placeholder="${maxHeart(profile) || ''}"><small>Laisse vide pour l’estimation selon l’âge.</small></label></div></details></form></section>
       <section class="band" style="padding-top:0"><h2>Le vélo ne marche pas ?</h2><p>Ferme les autres applis de vélo, coupe puis rallume le Bluetooth, et approche-toi. Si rien ne change, copie ce rapport et envoie-le : il montre ce que dit la console.</p><div class="row" style="margin:14px 0"><button id="copy">Copier le rapport</button></div><details><summary>Voir le rapport</summary><pre>${esc(report())}</pre></details></section>`;
     $('#pf').onsubmit = e => e.preventDefault();
-    $('#pf').onchange = async e => { const i = e.target; if (!i.checkValidity()) { i.reportValidity(); return; } await saveProfile({ [i.id]: i.type === 'checkbox' ? i.checked : +i.value || null, ...(i.id === 'ftp' ? { adj: 1 } : {}) }); toast('Enregistré', 1500); };
+    $('#pf').onchange = async e => { const i = e.target; if (!i.checkValidity()) { i.reportValidity(); return; } await saveProfile({ [i.id]: i.type === 'checkbox' ? i.checked : i.id === 'scene' ? i.value : +i.value || null, ...(i.id === 'ftp' ? { adj: 1 } : {}) }); toast('Enregistré', 1500); };
     $('#connect')?.addEventListener('click', connect); $('#off')?.addEventListener('click', () => { bike.close(); lastLog = bike.log; bike = null; route(); });
     $('#hr').onclick = async () => { try { heartName = await connectHeart(h => { seen.data({ heart: h }); ride?.data({ heart: h }); }); route(); } catch (e) { if (e.name !== 'NotFoundError') toast('Ceinture introuvable. Mets-la sur toi, puis réessaie.'); } };
     $('#save').onclick = () => download(`mon-velo-${new Date().toLocaleDateString('sv')}.json`, JSON.stringify({ app: 'mon-velo', version: 1, profile, rides: rides.map(({ sum, ...r }) => r) }), 'application/json');
@@ -233,7 +236,7 @@ async function connect() {
 }
 
 // ---- En selle
-let audio; const beep = (f = 880, d = .12) => { if (!audio) return; const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = f; g.gain.value = .15; o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + d); };
+let scene = null, audio; const beep = (f = 880, d = .12) => { if (!audio) return; const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = f; g.gain.value = .15; o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + d); };
 const speak = t => { if (!profile.voice || !globalThis.speechSynthesis || speed > 1) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'fr-FR'; speechSynthesis.speak(u); };
 const lock = async () => { if (wake && !wake.released) return; try { wake = await navigator.wakeLock?.request('screen'); } catch { wake = null; } };
 document.addEventListener('visibilitychange', () => { if ((ride || bikeState === 'live') && !document.hidden) lock(); if (document.hidden) draft(); });
@@ -243,7 +246,14 @@ addEventListener('beforeunload', e => { if (ride?.secs > 60) e.preventDefault();
 function begin(workout, resumed) {
   ride = resumed || new Ride(workout); audio ||= globalThis.AudioContext ? new AudioContext() : null; audio?.resume(); lock(); speed = 1; connect.rerun?.();
   live.hidden = false; document.body.style.overflow = 'hidden';
-  live.innerHTML = `<div class="cue" id="cue"></div><div class="big"><div class="watt"><b id="w"></b><p id="hint"></p><p id="aim"></p></div><div class="gauge" id="gauge"><i></i><u></u></div><div class="six" id="six"></div></div><div class="strip" id="strip"></div><footer><button id="again" hidden>Reconnecter</button>${ride.workout ? '<button id="skip">Étape suivante</button>' : ''}${DEMO ? '<button id="fast">Accélérer</button>' : ''}<button class="go" id="stop">Terminer</button></footer>`;
+  live.innerHTML = `<div class="cue" id="cue"></div>${profile.scene === 'aucun' ? '' : '<button class="scene" id="scene"><canvas aria-hidden="true"></canvas><span id="place"></span></button>'}<div class="big"><div class="watt"><b id="w"></b><p id="hint"></p><p id="aim"></p></div><div class="gauge" id="gauge"><i></i><u></u></div><div class="six" id="six"></div></div><div class="strip" id="strip"></div><footer><button id="again" hidden>Reconnecter</button>${ride.workout ? '<button id="skip">Étape suivante</button>' : ''}${DEMO ? '<button id="fast">Accélérer</button>' : ''}<button class="go" id="stop">Terminer</button></footer>`;
+  live.classList.toggle('plain', profile.scene === 'aucun'); scene?.stop(); scene = null;
+  if (profile.scene !== 'aucun') {
+    const state = () => ({ choice: profile.scene, secs: ride?.secs || 0, speed: ride?.moving && !['lost', 'off', 'connecting'].includes(bikeState) ? ride.speed / 3.6 * Math.min(speed, 4) : 0, level: ride?.step?.level }), name = n => { if ($('#place')) $('#place').textContent = n; };
+    const simple = () => { scene?.stop(); const old = $('#scene canvas'); if (!old || !ride) return; const c = document.createElement('canvas'); c.ariaHidden = 'true'; old.replaceWith(c); scene = new Scene(c, state, name); }; // secours si la 3D manque ou peine
+    try { scene = new Route3D($('#scene canvas'), state, name, simple); } catch (e) { console.warn('Décor 3D indisponible', e.message); scene = null; simple(); }
+    $('#scene').onclick = () => { const ids = SCENES.map(x => x[0]), i = ids.indexOf(sceneAt(profile.scene, ride.secs)); saveProfile({ scene: ids[(i + 1) % ids.length] }); };
+  }
   $('#stop').onclick = finish; $('#again').onclick = connect; let prev = null, alertAt = 0, low = 0, lastT = performance.now(), acc = 0, praised = false;
   $('#skip')?.addEventListener('click', () => {
     const s = ride.step, was = ride.workout, mine = ride; if (!s) return;
@@ -305,7 +315,7 @@ async function rate(r, feel) {
   if (w && r.sum.avgW && r === rides.at(-1)) { const adj = adapt(profile.adj, feel, r.done ?? Math.min(1, r.sum.secs / w.secs)); if (adj !== profile.adj) { r.change = `Prochaines cibles ${adj > profile.adj ? 'un peu plus hautes' : 'un peu plus basses'}, car tu as trouvé la séance ${FEEL[feel].toLowerCase()}.`; await saveProfile({ adj }); } }
   await store.putRides([r]); await store.set('feels', { ...await store.get('feels'), [r.id]: feel }); backup(); route(); toast(r.change || 'Merci, c’est noté.');
 }
-async function leave() { clearInterval(timer); ride = null; speed = 1; connect.rerun?.(); live.hidden = true; live.innerHTML = ''; document.body.style.overflow = ''; wake?.release?.().catch(() => {}); globalThis.speechSynthesis?.cancel(); await store.set('draft', null); }
+async function leave() { clearInterval(timer); scene?.stop(); scene = null; ride = null; speed = 1; connect.rerun?.(); live.hidden = true; live.innerHTML = ''; document.body.style.overflow = ''; wake?.release?.().catch(() => {}); globalThis.speechSynthesis?.cancel(); await store.set('draft', null); }
 
 async function welcome() {
   const v = await ask(`<form class="stack" method="dialog"><h2>Pour régler l’appli</h2><label>Année de naissance<input id="b0" type="number" inputmode="numeric" min="1920" max="2015"><small>Facultatif, sert à estimer le pouls maximal.</small></label><h3>Tu fais du vélo ou du sport…</h3><div class="feel"><button type="button" data-l="80">Je reprends en douceur</button><button type="button" data-l="110">De temps en temps</button><button type="button" data-l="150">Chaque semaine, je suis en forme</button></div><p class="soft"><small>En cas de problème cardiaque, de douleur ou de long arrêt, demande l’avis du médecin avant les séances soutenues. Arrête-toi si tu as mal à la poitrine ou la tête qui tourne.</small></p></form>`.replace(/data-l/g, 'data-v'));
