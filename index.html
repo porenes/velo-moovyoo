@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mon vélo</title>
+<meta name="robots" content="noindex">
+<meta name="description" content="Enregistre et analyse les séances d’un vélo d’appartement Bluetooth.">
+<meta name="theme-color" content="#ffcf1a">
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icons/icon.svg"><link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css"></head>
+<body>
+<nav id="nav" aria-label="Sections"><a href="#accueil">Rouler</a><a href="#seances">Séances</a><a href="#progres">Progrès</a><a href="#reglages">Réglages</a></nav>
+<div id="demo" hidden>Démonstration : vélo simulé et données inventées. <a href="./">Quitter la démo</a></div>
+<main id="view" tabindex="-1"></main>
+<section id="live" hidden aria-label="Séance en cours"></section>
+<dialog id="dlg"></dialog><div id="toast" role="status"></div>
+<noscript>Cette appli a besoin de JavaScript.</noscript>
+<script type="module" src="js/app.js"></script>
+</body></html>

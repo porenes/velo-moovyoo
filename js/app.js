@@ -1,0 +1,249 @@
+import { Bike, connectHeart } from './ble.js';
+import { Ride } from './ride.js';
+import { Store } from './store.js';
+import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks } from './metrics.js';
+import { WORKOUTS, byId, stepAt, target, suggest, adapt } from './workouts.js';
+import { tcx, csv, readBackup } from './export.js';
+
+const $ = s => document.querySelector(s), view = $('#view'), live = $('#live'), dlg = $('#dlg');
+const DEMO = new URLSearchParams(location.search).has('demo');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const nf = (x, d = 0) => x == null ? '–' : x.toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d });
+const clock = s => { s = Math.max(0, Math.round(s)); const h = s / 3600 | 0, m = s / 60 % 60 | 0; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
+const date = (t, o = { weekday: 'long', day: 'numeric', month: 'long' }) => new Date(t).toLocaleDateString('fr-FR', o);
+const FEEL = ['', 'Très facile', 'Facile', 'Juste bien', 'Dur', 'Très dur'];
+const store = new Store(DEMO ? 'mon-velo-demo' : 'mon-velo');
+let rides = [], profile = { ftp: 110, adj: 1, goal: 150, voice: true }, bike = null, bikeState = 'off', heartName = null, ride = null, install = null, wake = null, timer = null, speed = 1, stopDemo = null, lastLog = [];
+
+const toast = (m, ms = 5000) => { $('#toast').textContent = m; clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', ms); };
+const saveProfile = p => { profile = { ...profile, ...p }; return store.set('profile', profile); };
+const ask = html => new Promise(ok => { dlg.innerHTML = html; dlg.returnValue = ''; dlg.showModal(); dlg.onclose = () => ok(dlg.returnValue); dlg.querySelectorAll('[data-v]').forEach(b => b.onclick = () => dlg.close(b.dataset.v)); });
+function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+
+// ---- Dessins
+function profileSvg(w, done = null) {
+  let x = 0; const bars = w.steps.map(s => { const W = s[0] / w.secs * 1000, a = s[1] / 1.2 * 100, b = s[2] / 1.2 * 100, p = `<path d="M${x + 1} 100V${100 - a}L${x + W - 1} ${100 - b}V100Z" fill="var(--z${zoneOf((s[1] + s[2]) / 2)})"/>`; x += W; return p; }).join('');
+  const c = done == null ? '' : `<rect width="${Math.min(1, done / w.secs) * 1000}" height="100" fill="var(--bg)" opacity=".6"/><rect x="${Math.min(.996, done / w.secs) * 1000}" width="4" height="100" fill="var(--red)"/>`;
+  return `<svg class="prof" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">${bars}${c}</svg>`;
+}
+const borne = (min, goal) => `<svg viewBox="0 0 320 330" role="img" aria-label="${min} minutes sur ${goal} cette semaine">
+<path d="M-900 268H1200V330H-900Z" fill="#3d4448"/><path d="M-900 262H1200V272H-900Z" fill="#fff"/><path d="M236 272l84 0 0-16-60-10z" fill="#1b2125" opacity=".22"/>
+<path d="M60 272V120a100 100 0 0 1 200 0V272Z" fill="#fff"/><path d="M60 122V120a100 100 0 0 1 200 0v2Z" fill="#c8202a"/><path d="M226 45a100 100 0 0 1 34 75V272H234V120a100 100 0 0 0-8-75Z" fill="#1b2125" opacity=".14"/>
+<g text-anchor="middle" font-family="Overpass,sans-serif" font-weight="900"><text x="156" y="88" font-size="30" fill="#fff">Semaine</text><text x="152" y="194" font-size="70" fill="#1b2125">${min}</text><text x="152" y="232" font-size="24" font-weight="700" fill="#1b2125">sur ${goal} min</text></g>
+<rect x="60" y="260" width="${200 * Math.min(1, min / goal)}" height="12" fill="#c8202a"/></svg>`;
+
+const charts = new ResizeObserver(es => es.forEach(e => e.target.draw?.()));
+function lineChart(el, { title, values, xs, color = 'var(--data)', unit = '', zero = false, x = clock, lines, digits = 0 }) {
+  const series = lines || [{ values, color }], n = series[0].values.length;
+  el.className = 'chart'; el.innerHTML = `<figcaption>${title}</figcaption><svg role="img" aria-label="${esc(title)}"></svg><div class="tip" hidden></div>`;
+  const svg = el.querySelector('svg'), tip = el.querySelector('.tip'), all = series.flatMap(s => s.values).filter(v => v != null);
+  let lo = zero ? 0 : all.reduce((a, b) => Math.min(a, b), Infinity), hi = all.reduce((a, b) => Math.max(a, b), 0); if (!zero) { lo = Math.floor(lo / 10) * 10; } hi = Math.max(lo + 10, Math.ceil(hi / 10) * 10);
+  const L = 40, B = 24; let X;
+  svg.draw = () => {
+    const W = svg.clientWidth, H = 170; if (!W) return; X = i => L + (W - L - 8) * i / Math.max(1, n - 1); const Y = v => 8 + (H - B - 8) * (1 - (v - lo) / (hi - lo));
+    const step = Math.max(1, Math.floor(n / W));
+    svg.innerHTML = [lo, (lo + hi) / 2, hi].map(v => `<line x1="${L}" x2="${W - 8}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)"/><text x="${L - 8}" y="${Y(v) + 5}" text-anchor="end">${nf(v)}</text>`).join('')
+      + series.map(s => { let d = '', pen = 'M'; for (let i = 0; i < n; i += step) { const v = s.values[i]; if (v == null) { pen = 'M'; continue; } d += `${pen}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`; pen = 'L'; } return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" ${s.dash ? 'stroke-dasharray="6 5"' : ''} stroke-linejoin="round"/>`; }).join('')
+      + [0, .5, 1].map((f, k) => `<text x="${X((n - 1) * f)}" y="${H - 4}" text-anchor="${['start', 'middle', 'end'][k]}">${x(xs ? xs[Math.round((n - 1) * f)] : (n - 1) * f)}</text>`).join('') + '<line class="cur" y1="8" y2="146" stroke="var(--ink)" visibility="hidden"/>';
+  };
+  svg.onpointermove = svg.onpointerdown = e => { const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n - 1, Math.round((e.clientX - r.left - L) / (r.width - L - 8) * (n - 1)))), c = svg.querySelector('.cur'); c.setAttribute('x1', X(i)); c.setAttribute('x2', X(i)); c.setAttribute('visibility', 'visible');
+    tip.hidden = false; tip.textContent = `${x(xs ? xs[i] : i)} · ${series.map(s => `${s.name ? s.name + ' ' : ''}${nf(s.values[i], digits)}${unit}`).join(' · ')}`; const half = tip.offsetWidth / 2; tip.style.left = Math.max(half, Math.min(r.width - half, X(i))) + 'px'; };
+  svg.onpointerleave = () => { tip.hidden = true; svg.querySelector('.cur')?.setAttribute('visibility', 'hidden'); };
+  charts.observe(svg);
+}
+function weekChart(el, ws, goal) {
+  el.className = 'chart'; el.innerHTML = '<figcaption>Minutes par semaine</figcaption><svg role="img" aria-label="Minutes par semaine"></svg><div class="tip" hidden></div>';
+  const svg = el.querySelector('svg'), tip = el.querySelector('.tip'), hi = Math.max(goal * 1.15, ...ws.map(w => w.min));
+  svg.draw = () => { const W = svg.clientWidth; if (!W) return; const H = 170, bw = (W - 40) / ws.length, Y = v => 8 + 138 * (1 - v / hi), b = Math.min(34, bw - 6);
+    svg.innerHTML = `<line x1="40" x2="${W}" y1="146" y2="146" stroke="var(--line)"/>` + ws.map((w, i) => { const x = 40 + bw * i + (bw - b) / 2, h = 146 - Y(w.min), r = Math.min(4, h); return (w.min ? `<path d="M${x} 146V${146 - h + r}q0-${r} ${r}-${r}h${b - 2 * r}q${r} 0 ${r} ${r}V146Z" fill="var(--data)"/>` : '') + `<rect data-i="${i}" x="${40 + bw * i}" width="${bw}" height="146" fill="transparent"/>` + (i % 3 === ws.length % 3 - 1 || i === ws.length - 1 ? `<text x="${i === ws.length - 1 ? W : x + b / 2}" y="166" text-anchor="${i === ws.length - 1 ? 'end' : 'middle'}">${i === ws.length - 1 ? 'cette sem.' : date(w.start, { day: 'numeric', month: 'short' })}</text>` : ''); }).join('') + `<line x1="40" x2="${W}" y1="${Y(goal)}" y2="${Y(goal)}" stroke="var(--red)" stroke-width="2" stroke-dasharray="6 5"/><text x="34" y="${Y(goal) + 5}" text-anchor="end">${goal}</text>`; };
+  svg.onpointermove = svg.onpointerdown = e => { const i = e.target.dataset?.i; if (i == null) return; const w = ws[i], r = svg.getBoundingClientRect(); tip.hidden = false; tip.textContent = `Semaine du ${date(w.start, { day: 'numeric', month: 'short' })} : ${w.min} min, ${w.n} séance${w.n > 1 ? 's' : ''}`; const h = tip.offsetWidth / 2; tip.style.left = Math.max(h, Math.min(r.width - h, e.clientX - r.left)) + 'px'; };
+  svg.onpointerleave = () => tip.hidden = true; charts.observe(svg);
+}
+
+// ---- Pages
+const connected = () => ['connected', 'live', 'silent'].includes(bikeState);
+const stateText = () => ({ off: '', connecting: 'Connexion au vélo…', connected: `${bike?.name} est connecté. Donne quelques coups de pédale.`, live: `${bike?.name} est connecté et envoie ses données.`, silent: `${bike?.name} est connecté mais n’envoie rien. Pédale un peu ; si rien ne vient, ouvre Réglages puis « Copier le rapport ».`, lost: 'Connexion perdue, nouvelle tentative…' })[bikeState];
+const statCells = a => `<div class="stats">${a.filter(x => x[1] != null).map(([l, v, u = '', d = 0]) => `<div><b>${typeof v === 'number' ? nf(v, d) : esc(v)}<small> ${u}</small></b><span>${l}</span></div>`).join('')}</div>`;
+const rideName = r => byId(r.workout)?.name || 'Sortie libre';
+const rideItems = rs => `<ul class="list">${rs.map(r => `<li><a class="item" href="#bilan-${r.id}"><b>${esc(rideName(r))}</b><b>${clock(r.sum.secs)}</b><span>${date(r.start)}</span><span>${nf(r.sum.km, 1)} km${r.sum.avgW ? ` · ${r.sum.avgW} W` : ''}</span></a></li>`).join('')}</ul>`;
+
+const pages = {
+  accueil() {
+    const s = suggest(rides), wk = weeks(rides, 1)[0], free = connected() || bikeState === 'lost';
+    view.innerHTML = `<section class="band hero"><div><div class="txt"><h1>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} minutes</h1><p>${s.why}</p>${profileSvg(s.workout)}
+      <div class="row">${free ? '<button class="go" id="start">Commencer</button><button id="free">Rouler librement</button>' : `<button class="go" id="connect" ${bikeState === 'connecting' ? 'disabled' : ''}>Connecter le vélo</button>${DEMO ? '' : '<a class="btn" href="?demo">Voir la démo</a>'}`}</div><p class="state" id="state" role="status">${esc(stateText())}</p></div><div class="art">${borne(wk.min, profile.goal)}</div></div></section>
+      ${!navigator.bluetooth && !DEMO ? `<section class="band" style="padding-bottom:0"><div class="note"><h3>Ce navigateur ne sait pas se connecter au vélo</h3><p>${/iPhone|iPad/.test(navigator.userAgent) ? 'Sur iPhone et iPad, installe l’appli gratuite Bluefy depuis l’App Store, puis ouvre cette même adresse dedans.' : 'Ouvre cette page avec Google Chrome ou Microsoft Edge, sur un téléphone Android ou un ordinateur.'}</p></div></section>` : ''}
+      <section class="band"><h2>${rides.length ? 'Dernières séances' : 'Comment ça marche'}</h2>${rides.length ? rideItems([...rides].reverse().slice(0, 4)) : `<div class="two"><p><b>Avant de commencer.</b> Ferme Kinomap ou toute autre appli de vélo : la console ne parle qu’à une appli à la fois. Donne quelques coups de pédale pour l’allumer.</p><p><b>Ensuite.</b> Appuie sur « Connecter le vélo », choisis-le dans la liste, puis roule. L’appli enregistre tout et s’arrête toute seule quand tu ne pédales plus.</p></div>`}</section>`;
+    $('#connect')?.addEventListener('click', connect); $('#start')?.addEventListener('click', () => begin(s.workout)); $('#free')?.addEventListener('click', () => begin(null));
+  },
+  seances() {
+    const kinds = { facile: 'Facile', endurance: 'Endurance', soutenu: 'Soutenu', intense: 'Intense' }, s = suggest(rides);
+    view.innerHTML = `<section class="band"><h1>Séances</h1><p class="soft" style="margin-top:10px">Les cibles sont calculées pour toi et bougent selon ton ressenti. Plus la barre est haute et foncée, plus c’est dur.</p></section><section class="band" style="padding-top:0">${Object.entries(kinds).map(([k, n]) => `<h2 style="margin-top:28px">${n}</h2>${WORKOUTS.filter(w => w.kind === k).map(w => `<article class="wk"><div><h3>${w.name}${w === s.workout ? ' (conseillée aujourd’hui)' : ''}</h3><p>${w.why}</p><p class="soft">${Math.round(w.secs / 60)} minutes, jusqu’à ${target(Math.max(...w.steps.map(x => x[1])), profile)[1]} W</p></div>${profileSvg(w)}<button data-w="${w.id}">Choisir</button></article>`).join('')}`).join('')}</section>`;
+    view.querySelectorAll('[data-w]').forEach(b => b.onclick = () => detail(byId(b.dataset.w)));
+  },
+  progres() {
+    if (!rides.length) { view.innerHTML = '<section class="band"><h1>Progrès</h1><p style="margin-top:12px">Tes courbes apparaîtront après ta première séance.</p></section>'; return; }
+    const ws = weeks(rides), f = fitness(rides), now = f.at(-1), young = f.length < 28, top = s => rides.reduce((m, r) => Math.max(m, r.sum.best?.[s] || 0), 0) || null, c = f.slice(-90);
+    const ago = f.at(-29)?.base, up = now.base - (ago ?? 0);
+    view.innerHTML = `<section class="band"><h1>${young ? 'Tes premières semaines' : up > 1 ? 'Ta forme monte' : up < -1 ? 'Ta forme baisse un peu' : 'Ta forme est stable'}</h1><p class="soft" style="margin:10px 0 26px">${young ? 'Il faut environ quatre semaines de séances pour que la forme de fond devienne parlante.' : `Forme de fond : ${nf(ago)} il y a quatre semaines, ${nf(now.base)} aujourd’hui. ${now.fresh < -8 ? 'Tu es fatigué en ce moment, pense à récupérer.' : now.fresh > 5 ? 'Tu es bien reposé.' : 'Fatigue et repos s’équilibrent.'}`}</p>
+      ${statCells([['Séances', rides.length], ['Kilomètres', rides.reduce((s, r) => s + r.sum.km, 0), 'km'], ['Heures', rides.reduce((s, r) => s + r.sum.secs, 0) / 3600, 'h', 1], ['Meilleure minute', top(60), 'W'], ['Meilleures 5 minutes', top(300), 'W'], ['Meilleures 20 minutes', top(1200), 'W']])}</section>
+      <section class="band" style="padding-top:0"><div class="two"><figure id="cw"></figure><div><figure id="cf"></figure><p class="soft"><small>Trait plein : forme de fond, ce que tu as construit en six semaines. Pointillé : fatigue des sept derniers jours.</small></p></div></div>
+      <details><summary>Voir les semaines en tableau</summary><div class="scroll"><table><tr><th>Semaine du</th><th>Séances</th><th>Minutes</th><th>Km</th></tr>${[...ws].reverse().map(w => `<tr><td>${date(w.start, { day: 'numeric', month: 'short' })}</td><td>${w.n}</td><td>${w.min}</td><td>${nf(w.km, 1)}</td></tr>`).join('')}</table></div></details></section>
+      <section class="band" style="padding-top:0"><h2>Toutes les séances</h2>${rideItems([...rides].reverse())}</section>`;
+    weekChart($('#cw'), ws, profile.goal);
+    lineChart($('#cf'), { title: 'Forme de fond et fatigue', zero: true, xs: c.map(d => d.day), x: t => date(t, { day: 'numeric', month: 'short' }), lines: [{ name: 'Fatigue', values: c.map(d => d.tired), color: 'var(--soft)', dash: 1 }, { name: 'Forme', values: c.map(d => d.base), color: 'var(--data)' }] });
+  },
+  reglages() {
+    view.innerHTML = `<section class="band"><h1>Réglages</h1></section><section class="band" style="padding-top:0"><h2>Toi</h2><form class="form" id="pf">
+      <label>Année de naissance<input id="birth" type="number" inputmode="numeric" min="1920" max="2015" value="${profile.birth || ''}"><small>Sert à estimer le pouls maximal.</small></label>
+      <label>Pouls maximal<input id="hrMax" type="number" inputmode="numeric" min="90" max="220" value="${profile.hrMax || ''}" placeholder="${maxHeart(profile) || ''}"><small>Laisse vide pour l’estimation selon l’âge.</small></label>
+      <label>Alerte de pouls<input id="hrAlert" type="number" inputmode="numeric" min="80" max="220" value="${profile.hrAlert || ''}"><small>L’appli prévient au-dessus. À fixer avec le médecin.</small></label>
+      <label>Puissance de référence, en watts<input id="ftp" type="number" inputmode="numeric" min="40" max="500" required value="${profile.ftp}"><small>Ce que tu pourrais tenir environ une heure. Toutes les cibles en dépendent.</small></label>
+      <label>Objectif de la semaine, en minutes<input id="goal" type="number" inputmode="numeric" min="20" max="1500" required value="${profile.goal}"><small>L’OMS conseille au moins 150 minutes d’effort modéré.</small></label>
+      <label class="check"><input id="voice" type="checkbox" ${profile.voice ? 'checked' : ''}>Annoncer les étapes à voix haute</label></form></section>
+      <section class="band" style="padding-top:0"><div class="two"><div><h2>Appareils</h2><p>${esc(stateText() || 'Aucun vélo connecté.')}</p><p class="soft">${heartName ? `Cardio : ${esc(heartName)}` : 'Une ceinture cardio Bluetooth peut être ajoutée au vélo.'}</p><div class="row" style="margin-top:14px">${bike ? '<button id="off">Déconnecter le vélo</button>' : '<button class="go" id="connect">Connecter le vélo</button>'}<button id="hr" ${navigator.bluetooth ? '' : 'disabled'}>Ajouter une ceinture cardio</button></div></div>
+      <div><h2>Mes données</h2><p>Tout reste sur cet appareil. Fais une sauvegarde de temps en temps, ou pour passer sur un autre appareil.</p><div class="row" style="margin-top:14px"><button id="save">Sauvegarder</button><button id="load">Restaurer</button><input id="file" type="file" accept=".json,application/json" hidden></div>${install ? '<div class="row" style="margin-top:12px"><button class="go" id="inst">Installer l’appli</button></div>' : ''}</div></div></section>
+      <section class="band" style="padding-top:0"><h2>Le vélo ne marche pas ?</h2><p>Ferme les autres applis de vélo, coupe puis rallume le Bluetooth, et approche-toi. Si rien ne change, copie ce rapport et envoie-le : il montre ce que dit la console.</p><div class="row" style="margin:14px 0"><button id="copy">Copier le rapport</button></div><details><summary>Voir le rapport</summary><pre>${esc(report())}</pre></details></section>`;
+    $('#pf').onsubmit = e => e.preventDefault();
+    $('#pf').onchange = async e => { const i = e.target; if (!i.checkValidity()) { i.reportValidity(); return; } await saveProfile({ [i.id]: i.type === 'checkbox' ? i.checked : +i.value || null, ...(i.id === 'ftp' ? { adj: 1 } : {}) }); toast('Enregistré', 1500); };
+    $('#connect')?.addEventListener('click', connect); $('#off')?.addEventListener('click', () => { bike.close(); lastLog = bike.log; bike = null; route(); });
+    $('#hr').onclick = async () => { try { heartName = await connectHeart(h => { ride?.data({ heart: h }); }); route(); } catch (e) { if (e.name !== 'NotFoundError') toast('Ceinture introuvable. Mets-la sur toi, puis réessaie.'); } };
+    $('#save').onclick = () => download(`mon-velo-${new Date().toLocaleDateString('sv')}.json`, JSON.stringify({ app: 'mon-velo', version: 1, profile, rides: rides.map(({ sum, ...r }) => r) }), 'application/json');
+    $('#load').onclick = () => $('#file').click();
+    $('#file').onchange = async e => { try { const rs = readBackup(await e.target.files[0].text(), profile); await store.putRides(rs); await reload(); toast(`${rs.length} séances restaurées`); route(); } catch (x) { toast(x instanceof SyntaxError ? 'Ce fichier est illisible.' : x.message); } };
+    $('#inst')?.addEventListener('click', async () => { install.prompt(); await install.userChoice; install = null; route(); });
+    $('#copy').onclick = async () => { try { await navigator.clipboard.writeText(report()); toast('Rapport copié. Colle-le dans un message.'); } catch { toast('Copie refusée : ouvre « Voir le rapport » et sélectionne le texte.'); } };
+  },
+  bilan(id) {
+    const r = rides.find(r => r.id === id); if (!r) return pages.accueil();
+    const s = r.sum, col = i => r.samples.map(x => x[i]), sm = a => a.map((_, i) => { const p = a.slice(Math.max(0, i - 4), i + 5).filter(v => v != null); return p.length ? p.reduce((x, y) => x + y, 0) / p.length : null; });
+    const before = rides.filter(x => x.start < r.start), rec = [[60, 'sur une minute'], [300, 'sur 5 minutes'], [1200, 'sur 20 minutes']].filter(([k]) => before.length >= 3 && s.best?.[k] > Math.max(0, ...before.map(x => x.sum.best?.[k] || 0)));
+    const est = s.best?.[1200] ? Math.round(s.best[1200] * .95) : 0;
+    view.innerHTML = `<section class="band"><h1>${esc(rideName(r))}</h1><p class="soft" style="margin:8px 0 26px">${date(r.start, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} à ${new Date(r.start).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}${r.feel ? `. Ressenti : ${FEEL[r.feel].toLowerCase()}` : ''}</p>
+      ${statCells([['Durée', clock(s.secs)], ['Distance', s.km, 'km', 1], ['Puissance moyenne', s.avgW, 'W'], ['Cadence moyenne', s.avgCad, 'tr/min'], ['Pouls moyen', s.avgHr, 'bpm'], ['Pouls le plus haut', s.maxHr, 'bpm'], ['Calories, environ', s.kcal, 'kcal'], ['Charge', s.load]])}</section>
+      <section class="band" style="padding-top:0"><div class="note">${rec.length ? `<p><b>Nouveau record</b> ${rec.map(x => x[1]).join(', ')}.</p>` : ''}<p>${s.load < 25 ? 'Séance légère : tu peux rouler demain sans souci.' : s.load < 60 ? 'Séance utile : une nuit de repos suffit en général.' : 'Grosse séance : garde un jour facile ou de repos derrière.'}</p>${s.drift != null ? `<p>${s.drift < 5 ? `Ton pouls est resté stable à effort égal (${nf(s.drift, 1)} % de dérive) : bonne endurance.` : `Ton pouls a monté de ${nf(s.drift, 1)} % à effort égal. C’est courant s’il fait chaud ou si tu bois peu ; sinon, l’endurance le fera baisser.`}</p>` : ''}${r.change ? `<p>${esc(r.change)}</p>` : ''}${est > profile.ftp ? `<p>Tes 20 meilleures minutes montrent que ta puissance de référence est plutôt de ${est} W (${profile.ftp} W aujourd’hui).</p><div class="row"><button class="go" id="ftpup">Passer à ${est} W</button></div>` : ''}</div></section>
+      <section class="band" style="padding-top:0"><div class="two"><div>${s.avgW ? '<figure id="c1"></figure>' : ''}${s.avgHr ? '<figure id="c4"></figure>' : ''}</div><div>${s.avgCad ? '<figure id="c2"></figure>' : ''}${s.zones ? `<h3 style="margin-bottom:12px">Temps par effort, selon ${s.zoneBy === 'pouls' ? 'le pouls' : 'la puissance'}</h3><div class="zones">${ZONES.map((z, i) => `<div><span>${z.name}</span><i style="width:${s.zones[i] / Math.max(...s.zones) * 100}%;background:var(--z${i})"></i><span>${clock(s.zones[i])}</span></div>`).join('')}</div>` : ''}</div></div></section>
+      <section class="band" style="padding-top:0"><h2>Emporter cette séance</h2><p>Le fichier TCX s’importe dans Strava, Garmin Connect ou Intervals.icu. Le CSV s’ouvre dans Excel.</p><div class="row" style="margin-top:14px"><button id="tcx">Fichier TCX</button><button id="csv">Fichier CSV</button><button id="del">Supprimer</button></div></section>`;
+    if (s.avgW) lineChart($('#c1'), { title: 'Puissance, en watts', values: sm(col(1)), unit: ' W', zero: true });
+    if (s.avgCad) lineChart($('#c2'), { title: 'Cadence, en tours par minute', values: sm(col(2)), zero: true });
+    if (s.avgHr) lineChart($('#c4'), { title: 'Pouls, en battements par minute', values: sm(col(4)), color: 'var(--red)' });
+    const name = `velo-${new Date(r.start).toLocaleDateString('sv')}`;
+    $('#tcx').onclick = () => download(name + '.tcx', tcx(r), 'application/vnd.garmin.tcx+xml'); $('#csv').onclick = () => download(name + '.csv', '\ufeff' + csv(r), 'text/csv');
+    $('#ftpup')?.addEventListener('click', async () => { await saveProfile({ ftp: est, adj: 1 }); toast('Les prochaines cibles sont à jour.'); route(); });
+    $('#del').onclick = async () => { if (await ask('<div class="stack"><h2>Supprimer cette séance ?</h2><p>Elle ne pourra pas être récupérée.</p><div class="row"><button class="go" data-v="oui">Supprimer</button><button data-v="">Garder</button></div></div>') === 'oui') { await store.delRide(r.id); await reload(); location.hash = 'progres'; } };
+  },
+};
+const report = () => [`Navigateur : ${navigator.userAgent}`, `Bluetooth web : ${navigator.bluetooth ? 'oui' : 'non'}`, `État : ${bikeState}`, `Protocole : ${bike?.protocol || 'aucun'}`, ...(bike?.log || lastLog)].join('\n');
+function route() {
+  const h = decodeURIComponent(location.hash.slice(1)) || 'accueil', b = h.match(/^bilan-(\d+)$/); charts.disconnect();
+  b ? pages.bilan(+b[1]) : (Object.hasOwn(pages, h) && h !== 'bilan' ? pages[h] : pages.accueil)();
+  document.querySelectorAll('#nav a').forEach(a => a.hash === '#' + (b ? 'progres' : h) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+}
+addEventListener('hashchange', () => { route(); scrollTo(0, 0); view.focus({ preventScroll: true }); });
+const reload = async () => { rides = (await store.rides()).sort((a, b) => a.start - b.start); };
+
+async function detail(w) {
+  let t = 0; const v = await ask(`<div class="stack"><h2>${w.name}</h2><p>${w.why}</p>${profileSvg(w).replace('class="prof"', 'class="prof" style="width:100%;height:90px"')}<div class="scroll"><table>${w.steps.map(s => { const [a, b] = target((s[1] + s[2]) / 2, profile); t += s[0]; return `<tr><td>${s[4]}</td><td>${clock(s[0])}</td><td>${a} à ${b} W</td></tr>`; }).join('')}</table></div><div class="row">${connected() ? '<button class="go" data-v="go">Commencer</button>' : '<button class="go" data-v="co">Connecter le vélo</button>'}<button data-v="">Fermer</button></div></div>`);
+  if (v === 'go') begin(w); if (v === 'co' && await connect()) begin(w);
+}
+
+// ---- Connexion
+async function connect() {
+  if (!DEMO && !navigator.bluetooth) { toast('Ce navigateur ne gère pas le Bluetooth. Utilise Chrome ou Edge ; sur iPhone, Bluefy.'); return false; }
+  bike?.close(); let sim, dev;
+  if (DEMO) { sim = await import('./sim.js'); dev = sim.fakeFtms({ name: 'Vélo de démonstration' }); }
+  const b = bike = new Bike({ bluetooth: DEMO ? sim.chooser(dev) : navigator.bluetooth, onData: d => ride?.data(d), onState: s => { if (bike !== b || s === bikeState) return; bikeState = s; if (!ride && !dlg.open) route(); } });
+  try {
+    await b.choose();
+    if (DEMO) { stopDemo?.(); const run = () => { stopDemo?.(); stopDemo = sim.demoRider(dev, () => ride?.step ? ride.step.level * profile.ftp * profile.adj : null, speed); }; run(); connect.rerun = run; }
+    return true;
+  } catch (e) {
+    lastLog = b.log; b.note(`Échec : ${e.name} ${e.message}`); b.onState = () => {}; b.close(); bike = null; bikeState = 'off'; route();
+    if (e.name !== 'NotFoundError') toast(e.code === 'unknown' ? 'Cet appareil n’est pas reconnu comme un vélo. Vérifie que tu as choisi le bon dans la liste.' : 'Connexion impossible. Ferme les autres applis de vélo, pédale un peu, puis réessaie.', 9000);
+    return false;
+  }
+}
+
+// ---- En selle
+let audio; const beep = (f = 880, d = .12) => { if (!audio) return; const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = f; g.gain.value = .15; o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + d); };
+const speak = t => { if (!profile.voice || !globalThis.speechSynthesis || speed > 1) return; speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'fr-FR'; speechSynthesis.speak(u); };
+const lock = async () => { try { wake = await navigator.wakeLock?.request('screen'); } catch { wake = null; } };
+document.addEventListener('visibilitychange', () => { if (ride && !document.hidden) lock(); if (document.hidden) draft(); });
+const draft = () => { if (ride?.secs) store.set('draft', { start: ride.start, samples: ride.samples, workout: ride.workout?.id || null }); };
+addEventListener('beforeunload', e => { if (ride?.secs > 60) e.preventDefault(); });
+
+function begin(workout, resumed) {
+  ride = resumed || new Ride(workout); audio ||= globalThis.AudioContext ? new AudioContext() : null; audio?.resume(); lock(); speed = 1; connect.rerun?.();
+  live.hidden = false; document.body.style.overflow = 'hidden';
+  live.innerHTML = `<div class="cue" id="cue"></div><div class="big"><div class="watt"><b id="w"></b><p id="hint"></p></div><div class="gauge" id="gauge"><i></i><u></u></div><div class="six" id="six"></div></div><div class="strip" id="strip"></div><footer><button id="again" hidden>Reconnecter</button>${ride.workout ? '<button id="skip">Étape suivante</button>' : ''}${DEMO ? '<button id="fast">Accélérer</button>' : ''}<button class="go" id="stop">Terminer</button></footer>`;
+  $('#stop').onclick = finish; $('#again').onclick = connect; let prev = null, alertAt = 0, lastT = performance.now(), acc = 0, praised = false;
+  $('#skip')?.addEventListener('click', () => { const s = ride.step; if (!s) return; ride.workout = { ...ride.workout, steps: ride.workout.steps.map((x, i) => i === s.i ? [x[0] - Math.ceil(s.left), x[1], s.level, x[3], x[4]] : x), skipped: true }; ride.workout.secs = ride.workout.steps.reduce((a, x) => a + x[0], 0); paint(); });
+  $('#fast')?.addEventListener('click', e => { speed = speed > 1 ? 1 : 30; e.target.textContent = speed > 1 ? 'Vitesse normale' : 'Accélérer'; connect.rerun?.(); loop(); });
+  const paint = () => {
+    const l = ride.live, s = ride.step, cue = $('#cue'), lost = bikeState === 'lost' || bikeState === 'off', w = l.watts;
+    const paused = !ride.moving; cue.classList.toggle('bad', lost); $('#again').hidden = bikeState !== 'off';
+    cue.innerHTML = lost ? `<b>Connexion perdue</b><span>Tes données sont gardées. ${bikeState === 'off' ? 'Appuie sur Reconnecter.' : 'On essaie de retrouver le vélo.'}</span>` : paused ? `<b>${ride.secs ? 'En pause' : 'Pédale pour démarrer'}</b><strong>${clock(ride.secs)}</strong><span>${ride.secs ? 'Pédale pour reprendre.' : 'Le chrono part tout seul.'}</span>`
+      : s ? `<b>${s.step[4]}</b><strong>${clock(s.left)}</strong><span>${s.next ? `Ensuite : ${s.next[4]}` : 'Dernière étape'}</span>` : `<b>${ride.workout ? 'Séance terminée, bravo' : 'Sortie libre'}</b><strong>${clock(ride.secs)}</strong><span>${ride.workout ? 'Tu peux continuer ou terminer.' : ''}</span>`;
+    const main = w != null ? [Math.round(w), 'watts'] : l.cadence != null ? [Math.round(l.cadence), 'tr/min'] : ['–', '']; $('#w').innerHTML = `${main[0]}<small>${main[1]}</small>`;
+    const lvl = s?.level, z = ZONES[zoneOf(s ? lvl : (w || 0) / profile.ftp)], g = $('#gauge'), show = w != null; g.hidden = !show; let hint = '';
+    if (s) { const [a, b] = target(lvl, profile); hint = show ? `Vise ${a} à ${b} W. ${paused ? '' : w < a ? 'Un peu plus fort' : w > b ? 'Doucement' : 'C’est parfait'}` : `Effort ${z.effort}. ${z.say}.`;
+      const max = profile.ftp * 1.5, pc = v => Math.min(100, v / max * 100); g.firstChild.style.left = pc(a) + '%'; g.firstChild.style.width = pc(b) - pc(a) + '%'; g.firstChild.style.background = 'var(--z1)'; g.lastChild.style.left = pc(w || 0) + '%';
+    } else { hint = show ? `${z.name}. ${z.say}.` : ''; const pc = Math.min(100, (w || 0) / profile.ftp / 1.5 * 100); g.firstChild.style.left = 0; g.firstChild.style.width = pc + '%'; g.firstChild.style.background = `var(--z${zoneOf((w || 0) / profile.ftp)})`; g.lastChild.style.left = pc + '%'; }
+    const hot = profile.hrAlert && l.heart > profile.hrAlert; if (hot) { hint = `Pouls à ${l.heart} : lève le pied`; if (Date.now() - alertAt > 30000) { alertAt = Date.now(); beep(440, .5); speak('Pouls élevé, lève le pied'); } }
+    $('#hint').textContent = hint;
+    $('#six').innerHTML = [[w != null ? 'tr/min' : null, l.cadence, s ? `vise ${s.step[3]}` : ''], ['pouls', l.heart], [s ? null : 'km/h', ride.speed, '', 1], ['km', ride.km, '', 2], ['kcal', w != null ? ride.kj : null], ['résistance', l.resistance], [s || !ride.workout ? null : 'durée', clock(ride.secs)], [s ? 'durée' : null, clock(ride.secs)]].filter(x => x[0] && x[1] != null).map(([n, v, x, d]) => `<div><b>${typeof v === 'number' ? nf(v, d || 0) : v}</b><span>${n}${x ? `, ${x}` : ''}</span></div>`).join('');
+    if (ride.workout) $('#strip').innerHTML = profileSvg(ride.workout, ride.secs);
+  };
+  const loop = () => {
+    clearInterval(timer); lastT = performance.now(); acc = 0;
+    timer = setInterval(() => {
+      let n = 1; if (speed === 1) { const t = performance.now(); acc += (t - lastT) / 1000; lastT = t; n = Math.floor(acc + .05); acc -= n; if (n < 1) return; }
+      const moved = ride.tick(n, Date.now(), speed > 1 ? ride.secs + 1 : undefined), s = ride.step;
+      if (moved && s && s.i !== prev) { prev = s.i; beep(1100, .25); speak(`${s.step[4]}. ${clockSay(s.step[0])}.${ride.live.watts != null ? ` Vise ${target((s.step[1] + s.step[2]) / 2, profile).join(' à ')} watts.` : ''}`); }
+      else if (moved && s?.next && s.left <= 3 && speed === 1) beep();
+      if (ride.finished && !praised) { praised = true; speak('Séance terminée, bravo.'); }
+      if (ride.secs % 10 === 0 && moved) draft(); paint();
+    }, 1000 / speed);
+  };
+  loop(); paint();
+}
+const clockSay = s => s % 60 ? `${s} secondes` : s === 60 ? 'une minute' : `${s / 60} minutes`;
+
+async function finish() {
+  const r = ride;
+  if (r.secs < 60) { if (await ask('<div class="stack"><h2>Arrêter là ?</h2><p>Moins d’une minute : la séance ne sera pas gardée.</p><div class="row"><button class="go" data-v="oui">Arrêter</button><button data-v="">Continuer</button></div></div>') === 'oui') { await leave(); route(); } return; }
+  const v = await ask(`<div class="stack"><h2>C’était comment ?</h2><p>Ta réponse règle les prochaines séances.</p><div class="feel">${FEEL.slice(1).map((f, i) => `<button data-v="${i + 1}">${f}</button>`).join('')}</div><button data-v="">Continuer à rouler</button></div>`);
+  if (!v) return; const feel = +v, w = r.workout;
+  const rec = { id: r.start, start: r.start, workout: w?.id || null, feel, ftp: profile.ftp, samples: r.samples, sum: summarize(r.samples, profile, feel) };
+  if (w && rec.sum.avgW) { const done = w.skipped ? .8 : Math.min(1, r.secs / w.secs), adj = adapt(profile.adj, feel, done); if (adj !== profile.adj) { const up = adj > profile.adj; rec.change = `Prochaines cibles ${up ? 'un peu plus hautes' : 'un peu plus basses'}, car tu as trouvé la séance ${FEEL[feel].toLowerCase()}.`; await saveProfile({ adj }); } }
+  await store.putRides([rec]); await leave(); await reload(); location.hash = `bilan-${rec.id}`;
+}
+async function leave() { clearInterval(timer); ride = null; speed = 1; connect.rerun?.(); live.hidden = true; live.innerHTML = ''; document.body.style.overflow = ''; wake?.release?.().catch(() => {}); globalThis.speechSynthesis?.cancel(); await store.set('draft', null); }
+
+async function welcome() {
+  const v = await ask(`<form class="stack" method="dialog"><h2>Pour régler l’appli</h2><label>Année de naissance<input id="b0" type="number" inputmode="numeric" min="1920" max="2015"><small>Facultatif, sert à estimer le pouls maximal.</small></label><h3>Tu fais du vélo ou du sport…</h3><div class="feel"><button type="button" data-l="80">Je reprends en douceur</button><button type="button" data-l="110">De temps en temps</button><button type="button" data-l="150">Chaque semaine, je suis en forme</button></div><p class="soft"><small>En cas de problème cardiaque, de douleur ou de long arrêt, demande l’avis du médecin avant les séances soutenues. Arrête-toi si tu as mal à la poitrine ou la tête qui tourne.</small></p></form>`.replace(/data-l/g, 'data-v'));
+  const b = +dlg.querySelector('#b0').value; await saveProfile({ ftp: +v || 110, birth: b >= 1920 && b <= 2015 ? b : null, ready: true });
+}
+async function seedDemo() {
+  let s = 7; const rnd = () => (s = s * 16807 % 2147483647) / 2147483647, out = [], P = { ...profile, ftp: 135, birth: 1956 }, plan = ['endurance30', 'cadence', 'endurance45', 'tempo', 'cotes', 'recup'];
+  for (let d = 68, k = 0; d > 1; d -= 2 + (rnd() > .45), k++) {
+    const w = byId(k < 4 ? plan[k % 2] : plan[k % 6]), at = new Date(); at.setDate(at.getDate() - d); at.setHours(9 + k % 2, 12, 0, 0); let p = 40, h = 80; const gain = 1 + k * .004, samples = [];
+    for (let t = 0; t < w.secs; t++) { const g = stepAt(w, t); p += (g.level * 128 * gain - p) * .15 + (rnd() - .5) * 9; h += (66 + p * (.55 - k * .002) + t * .002 - h) * .02; samples.push([t, Math.round(p), Math.round(g.step[3] + (rnd() - .5) * 5), Math.round((8 + p * .16) * 10) / 10, Math.round(h)]); }
+    const feel = 2 + Math.round(rnd() * 1.4); out.push({ id: at.getTime(), start: at.getTime(), workout: w.id, feel, ftp: P.ftp, samples, sum: summarize(samples, P, feel) });
+  }
+  await store.putRides(out); await saveProfile({ ...P, ready: true, voice: false });
+}
+
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); install = e; if (location.hash === '#reglages') route(); });
+(async () => {
+  $('#demo').hidden = !DEMO;
+  try { await store.open(); } catch { view.innerHTML = '<section class="band"><h1>Stockage bloqué</h1><p>Sors de la navigation privée pour que l’appli puisse garder tes séances.</p></section>'; return; }
+  navigator.storage?.persist?.(); Object.assign(profile, await store.get('profile')); await reload();
+  if (DEMO && !rides.length) { await seedDemo(); await reload(); }
+  route(); if (!profile.ready) { await welcome(); route(); }
+  const d = await store.get('draft');
+  if (d?.samples?.length >= 60 && !rides.some(r => r.id === d.start)) {
+    const w = byId(d.workout); await store.putRides([{ id: d.start, start: d.start, workout: d.workout, feel: 0, ftp: profile.ftp, samples: d.samples, sum: summarize(d.samples, profile, 0) }]); await store.set('draft', null); await reload(); route(); toast(`Séance interrompue retrouvée et enregistrée${w ? ` : ${w.name}` : ''}.`, 8000);
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
