@@ -13,7 +13,8 @@ export class Ride {
   tick(n = 1, now = Date.now(), at = (now - this.start) / 1000) {
     const l = this.live, fresh = now - this.last < 5000;
     const turning = fresh && (l.cadence != null ? l.cadence > 0 : (l.watts || 0) > 0 || (l.speed || 0) > 0);
-    this.idle = turning ? 0 : this.idle + n; this.stale = !fresh;
+    this.idle = turning ? 0 : this.idle + (n > 1800 ? n : Math.min(n, 70)); // une courte mise en veille ne doit pas clore la séance
+    this.stale = !fresh;
     if (now - (this.lastHeart || 0) > 15000) delete l.heart;
     this.moving = turning || (fresh && this.idle <= 2 && this.secs > 0);
     if (!this.moving) return false;

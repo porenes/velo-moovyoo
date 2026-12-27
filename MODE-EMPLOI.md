@@ -6,7 +6,7 @@
 2. Donner quelques coups de pédale pour allumer la console.
 3. Ouvrir l'adresse de l'appli, puis **Connecter le vélo** et le choisir dans la liste.
 4. Appuyer sur **Commencer** (séance conseillée) ou **Rouler librement**.
-5. À la fin, **Terminer** et dire si c'était facile ou dur. La séance est enregistrée.
+5. À la fin, **Terminer** puis **Terminer et enregistrer**, et dire si c'était facile ou dur. En cas d'oubli, la séance s'enregistre toute seule après cinq minutes d'arrêt.
 
 **Pour l'avoir comme une appli** : menu de Chrome (trois points), puis « Ajouter à l'écran d'accueil ».
 

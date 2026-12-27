@@ -40,7 +40,7 @@ export async function sync(vault, local) {
   const got = [];
   await each(up, ({ sum, ...r }) => vault.write(`r-${r.id}`, r));
   await each(down, async id => { const r = await vault.read(`r-${id}`); if (r) got.push(r); });
-  const theirs = remote?.profile, profile = theirs && (local.first || (theirs.at || 0) > (local.profile.at || 0)) ? theirs : local.profile, meta = { profile, deleted: [...deleted].sort() };
+  const theirs = remote?.profile, profile = theirs && (local.first || (theirs.at || 0) > (local.profile.at || 0)) ? theirs : local.profile, feels = Object.fromEntries(Object.entries({ ...remote?.feels, ...local.feels }).sort(([a], [b]) => a - b)), meta = { profile, deleted: [...deleted].sort(), feels };
   if (JSON.stringify(meta) !== JSON.stringify(remote)) await vault.write('meta', meta);
-  return { sent: up.length, got, deleted: meta.deleted, profile: profile === theirs ? theirs : null, total: new Set([...mine, ...got.map(r => r.id)]).size - [...mine].filter(id => deleted.has(id)).length };
+  return { sent: up.length, got, deleted: meta.deleted, feels, profile: profile === theirs ? theirs : null, total: new Set([...mine, ...got.map(r => r.id)]).size - [...mine].filter(id => deleted.has(id)).length };
 }

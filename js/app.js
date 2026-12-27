@@ -1,7 +1,7 @@
 import { Bike, connectHeart } from './ble.js';
 import { Ride } from './ride.js';
 import { Store } from './store.js';
-import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks } from './metrics.js';
+import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks, monday } from './metrics.js';
 import { WORKOUTS, byId, stepAt, target, suggest, adapt } from './workouts.js';
 import { tcx, csv, readBackup } from './export.js';
 import { Vault, sync, readKey } from './sync.js';
@@ -16,29 +16,34 @@ const FEEL = ['', 'Très facile', 'Facile', 'Juste bien', 'Dur', 'Très dur'];
 const store = new Store(DEMO ? 'mon-velo-demo' : 'mon-velo');
 let rides = [], profile = { ftp: 110, adj: 1, goal: 150, voice: true }, bike = null, bikeState = 'off', heartName = null, ride = null, install = null, wake = null, timer = null, speed = 1, stopDemo = null, lastLog = [];
 
-const toast = (m, ms = 5000) => { $('#toast').textContent = m; clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', ms); };
+const toast = (m, ms = 5000, act) => { $('#toast').textContent = m; if (act) { const b = document.createElement('button'); b.textContent = act[0]; b.onclick = () => { $('#toast').textContent = ''; act[1](); }; $('#toast').append(b); } clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', ms); };
 const saveProfile = async p => { profile = { ...profile, ...p, at: Date.now() }; await store.set('profile', profile); backup(); };
 // Copie en ligne : après chaque séance, à l'ouverture et au retour du réseau. Un échec ne bloque jamais l'appli.
 let vault = null, copy = { state: 'off' }, copying = false, again = false;
 const copyText = () => ({ off: 'La copie en ligne n’est pas activée : tout est seulement sur cet appareil. Fais une sauvegarde de temps en temps.', run: 'Copie en ligne en cours…', ok: `Copie en ligne à jour : ${copy.total} séance${copy.total > 1 ? 's' : ''}, ${copy.at ? new Date(copy.at).toLocaleString('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : ''}. Elle se fait toute seule après chaque séance.`, wait: 'Copie en ligne en attente d’internet. Tes séances sont bien sur cet appareil, l’appli réessaiera toute seule.', bad: 'La copie en ligne est refusée. Tes séances sont bien sur cet appareil : fais une sauvegarde et préviens la personne qui a installé l’appli.' })[copy.state];
-const setCopy = c => { copy = { ...copy, ...c }; const e = $('#copystate'); if (e) e.textContent = copyText(); };
+const setCopy = c => { copy = { ...copy, ...c }; const e = $('#copystate'); if (e) e.textContent = copyText(); document.querySelectorAll('.copyline').forEach(e => e.innerHTML = copyLine()); };
+const copyLine = () => ({ ok: 'Copie en ligne à jour.', run: 'Copie en ligne en cours…', wait: 'Copie en ligne dès le retour d’internet.', off: 'Gardé seulement sur cet appareil. <a href="#reglages">En savoir plus</a>', bad: '<b>La copie en ligne ne marche plus.</b> <a href="#reglages">Voir pourquoi</a>' })[copy.state];
 async function backup() {
   if (!vault) return; if (copying) { again = true; return; }
   copying = true; setCopy({ state: 'run' });
   try {
-    const first = !await store.get('synced'), at = profile.at || 0, deleted = await store.get('deleted') || [], restored = await store.get('restored') || [];
-    const r = await sync(vault, { rides, deleted, restored, first, profile });
+    const first = !await store.get('synced'), at = profile.at || 0, deleted = await store.get('deleted') || [], restored = await store.get('restored') || [], feels = await store.get('feels') || {};
+    const r = await sync(vault, { rides, deleted, restored, first, profile, feels });
     if (r.profile && (profile.at || 0) === at) { profile = { ...profile, ...r.profile }; await store.set('profile', profile); }
     const got = readBackup(JSON.stringify({ app: 'mon-velo', rides: r.got }), profile), gone = rides.filter(x => r.deleted.includes(x.id));
-    if (got.length) await store.putRides(got); for (const x of gone) await store.delRide(x.id);
+    for (const x of got) if (r.feels[x.id]) felt(x, r.feels[x.id]);
+    const rated = rides.filter(x => r.feels[x.id] && !feels[x.id] && x.feel !== r.feels[x.id] && !r.deleted.includes(x.id)); rated.forEach(x => felt(x, r.feels[x.id]));
+    await store.set('feels', { ...r.feels, ...await store.get('feels') });
+    if (got.length || rated.length) await store.putRides([...got, ...rated]); for (const x of gone) await store.delRide(x.id);
     await store.set('deleted', [...new Set([...r.deleted, ...(await store.get('deleted') || []).filter(id => !deleted.includes(id))])]);
     await store.set('restored', (await store.get('restored') || []).filter(id => !restored.includes(id)));
     const ok = { total: r.total, at: Date.now() }; await store.set('synced', ok); setCopy({ state: 'ok', ...ok });
-    if (got.length || gone.length || r.profile) { await reload(); if (!ride && !dlg.open) route(); }
+    if (got.length || gone.length || rated.length || r.profile) { await reload(); if (!ride && !dlg.open) route(); }
     if (got.length) toast(`${got.length} séance${got.length > 1 ? 's' : ''} récupérée${got.length > 1 ? 's' : ''} depuis la copie en ligne`);
   } catch (e) { console.warn('copie', e); setCopy({ state: e.status === 401 ? 'bad' : 'wait' }); }
   copying = false; if (again) { again = false; backup(); }
 }
+const felt = (x, feel) => { x.feel = feel; x.sum = summarize(x.samples, { ...profile, ftp: x.ftp || profile.ftp }, feel); };
 async function openVault() {
   if (DEMO) return; const m = location.hash.startsWith('#copie-') && readKey(location.hash); let key = await store.get('key');
   if (location.hash.startsWith('#copie-')) history.replaceState(null, '', location.pathname);
@@ -46,7 +51,7 @@ async function openVault() {
   if (key) { vault = await new Vault(key).open(); copy = { ...copy, ...await store.get('synced') }; if (!m) backup(); else { await backup(); toast(copy.state === 'ok' ? 'La copie en ligne est activée.' : copyText(), 8000); } }
 }
 addEventListener('online', () => backup());
-const ask = html => new Promise(ok => { dlg.innerHTML = html; dlg.returnValue = ''; dlg.showModal(); dlg.onclose = () => ok(dlg.returnValue); dlg.querySelectorAll('[data-v]').forEach(b => b.onclick = () => dlg.close(b.dataset.v)); });
+const ask = html => new Promise(ok => { dlg.innerHTML = html; dlg.returnValue = ''; dlg.showModal(); dlg.onclose = () => ok(dlg.returnValue); const t0 = performance.now(); dlg.querySelectorAll('[data-v]').forEach(b => b.onclick = () => { if (performance.now() - t0 > 600) dlg.close(b.dataset.v); }); }); // le délai évite qu'un double appui valide sans le vouloir
 function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
 
 // ---- Dessins
@@ -104,10 +109,10 @@ setInterval(showNow, 1000);
 const pages = {
   accueil() {
     const s = suggest(rides), wk = weeks(rides, 1)[0], free = connected() || bikeState === 'lost';
-    view.innerHTML = `${connected() ? `<section class="band now"><h2>En direct du vélo</h2><div class="stats" id="now">${nowHtml()}</div><p class="soft">${bikeState === 'silent' ? 'Le vélo est connecté mais n’envoie rien. Pédale quelques secondes ; si rien ne vient, va dans Réglages et copie le rapport.' : 'Si l’écran du vélo s’éteint, c’est normal : tout s’affiche ici. Appuie sur Commencer pour enregistrer.'}</p></section>` : ''}<section class="band hero"><div><div class="txt"><h1>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} minutes</h1><p>${s.why}</p>${profileSvg(s.workout)}
-      <div class="row">${free ? '<button class="go" id="start">Commencer</button><button id="free">Rouler librement</button>' : `<button class="go" id="connect" ${bikeState === 'connecting' ? 'disabled' : ''}>Connecter le vélo</button>${DEMO ? '' : '<a class="btn" href="?demo">Voir la démo</a>'}`}</div><p class="state" id="state" role="status">${esc(stateText())}</p></div><div class="art">${borne(wk.min, profile.goal)}</div></div></section>
+    view.innerHTML = `${free ? `<section class="band now"><h2>En direct du vélo</h2><div class="stats" id="now">${nowHtml()}</div><div class="launch"><button class="go" id="start"><span>Commencer<small>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} min</small></span></button><button id="free">Rouler librement</button></div><p class="soft">${bikeState === 'silent' ? 'Le vélo est connecté mais n’envoie rien. Pédale quelques secondes ; si rien ne vient, va dans Réglages et copie le rapport.' : 'L’écran du vélo s’éteint, c’est normal : tout s’affiche ici.'}</p></section>` : ''}<section class="band hero"><div><div class="txt"><h1>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} minutes</h1><p>${s.why}</p>${profileSvg(s.workout)}
+      <div class="row">${free ? '' : `<button class="go" id="connect" ${bikeState === 'connecting' ? 'disabled' : ''}>Connecter le vélo</button>${DEMO ? '' : '<a class="btn" href="?demo">Voir la démo</a>'}`}</div><p class="state" id="state" role="status">${esc(stateText())}</p></div><div class="art">${borne(wk.min, profile.goal)}</div></div></section>
       ${!navigator.bluetooth && !DEMO ? `<section class="band" style="padding-bottom:0"><div class="note"><h3>Ce navigateur ne sait pas se connecter au vélo</h3><p>${/iPhone|iPad/.test(navigator.userAgent) ? 'Sur iPhone et iPad, installe l’appli gratuite Bluefy depuis l’App Store, puis ouvre cette même adresse dedans.' : 'Ouvre cette page avec Google Chrome ou Microsoft Edge, sur un téléphone Android ou un ordinateur.'}</p></div></section>` : ''}
-      <section class="band"><h2>${rides.length ? 'Dernières séances' : 'Comment ça marche'}</h2>${rides.length ? rideItems([...rides].reverse().slice(0, 4)) : `<div class="two"><p><b>Avant de commencer.</b> Ferme Kinomap ou toute autre appli de vélo : la console ne parle qu’à une appli à la fois. Donne quelques coups de pédale pour l’allumer.</p><p><b>Ensuite.</b> Appuie sur « Connecter le vélo », choisis-le dans la liste, puis roule. L’appli enregistre tout et s’arrête toute seule quand tu ne pédales plus.</p></div>`}</section>`;
+      <section class="band"><h2>${rides.length ? 'Dernières séances' : 'Comment ça marche'}</h2>${rides.length ? `<p class="soft saved">${rides.length} séance${rides.length > 1 ? 's' : ''} gardée${rides.length > 1 ? 's' : ''}. <span class="copyline">${copyLine()}</span></p>${rideItems([...rides].reverse().slice(0, 4))}` : `<div class="two"><p><b>Avant de commencer.</b> Ferme Kinomap ou toute autre appli de vélo : la console ne parle qu’à une appli à la fois. Donne quelques coups de pédale pour l’allumer.</p><p><b>Ensuite.</b> Appuie sur « Connecter le vélo », choisis-le dans la liste, puis roule. L’appli enregistre tout et se met en pause quand tu ne pédales plus. Après cinq minutes d’arrêt, elle enregistre la séance toute seule.</p></div>`}</section>`;
     $('#connect')?.addEventListener('click', connect); $('#start')?.addEventListener('click', () => begin(s.workout)); $('#free')?.addEventListener('click', () => begin(null));
   },
   seances() {
@@ -119,7 +124,7 @@ const pages = {
     if (!rides.length) { view.innerHTML = '<section class="band"><h1>Progrès</h1><p style="margin-top:12px">Tes courbes apparaîtront après ta première séance.</p></section>'; return; }
     const ws = weeks(rides), f = fitness(rides), now = f.at(-1), young = f.length < 28, top = s => rides.reduce((m, r) => Math.max(m, r.sum.best?.[s] || 0), 0) || null, c = f.slice(-90);
     const ago = f.at(-29)?.base, up = now.base - (ago ?? 0);
-    view.innerHTML = `<section class="band"><h1>${young ? 'Tes premières semaines' : up > 1 ? 'Ta forme monte' : up < -1 ? 'Ta forme baisse un peu' : 'Ta forme est stable'}</h1><p class="soft" style="margin:10px 0 26px">${young ? 'Il faut environ quatre semaines de séances pour que la forme de fond devienne parlante.' : `Forme de fond : ${nf(ago)} il y a quatre semaines, ${nf(now.base)} aujourd’hui. ${now.fresh < -8 ? 'Tu es fatigué en ce moment, pense à récupérer.' : now.fresh > 5 ? 'Tu es bien reposé.' : 'Fatigue et repos s’équilibrent.'}`}</p>
+    view.innerHTML = `<section class="band"><h1>${young ? 'Tes premières semaines' : up > 1 ? 'Ta forme monte' : up < -1 ? 'Ta forme baisse un peu' : 'Ta forme est stable'}</h1><p class="soft" style="margin:10px 0 26px">${young ? 'Il faut environ quatre semaines de séances pour que la forme de fond devienne parlante.' : `${up > 1 ? 'Tu tiens mieux l’effort qu’il y a quatre semaines.' : up < -1 ? 'Tu as un peu moins roulé ces dernières semaines. Ça revient vite.' : 'Tu gardes ton niveau d’il y a quatre semaines.'} ${now.fresh < -8 ? 'Tu es fatigué en ce moment, pense à récupérer.' : now.fresh > 5 ? 'Tu es bien reposé.' : 'Fatigue et repos s’équilibrent.'}`}</p>
       ${statCells([['Séances', rides.length], ['Kilomètres', rides.reduce((s, r) => s + r.sum.km, 0), 'km'], ['Heures', rides.reduce((s, r) => s + r.sum.secs, 0) / 3600, 'h', 1], ['Meilleure minute', top(60), 'W'], ['Meilleures 5 minutes', top(300), 'W'], ['Meilleures 20 minutes', top(1200), 'W']])}</section>
       <section class="band" style="padding-top:0"><div class="two"><figure id="cw"></figure><div><figure id="cf"></figure><p class="soft"><small>Trait plein : forme de fond, ce que tu as construit en six semaines. Pointillé : fatigue des sept derniers jours.</small></p></div></div>
       <details><summary>Voir les semaines en tableau</summary><div class="scroll"><table><tr><th>Semaine du</th><th>Séances</th><th>Minutes</th><th>Km</th></tr>${[...ws].reverse().map(w => `<tr><td>${date(w.start, { day: 'numeric', month: 'short' })}</td><td>${w.n}</td><td>${w.min}</td><td>${nf(w.km, 1)}</td></tr>`).join('')}</table></div></details></section>
@@ -128,15 +133,16 @@ const pages = {
     lineChart($('#cf'), { title: 'Forme de fond et fatigue', zero: true, xs: c.map(d => d.day), x: t => date(t, { day: 'numeric', month: 'short' }), lines: [{ name: 'Fatigue', values: c.map(d => d.tired), color: 'var(--soft)', dash: 1 }, { name: 'Forme', values: c.map(d => d.base), color: 'var(--data)' }] });
   },
   reglages() {
-    view.innerHTML = `<section class="band"><h1>Réglages</h1></section><section class="band" style="padding-top:0"><h2>Toi</h2><form class="form" id="pf">
+    view.innerHTML = `<section class="band"><h1>Réglages</h1></section><section class="band" style="padding-top:0"><div class="two"><div><h2>Vélo</h2><p>${esc(stateText() || 'Aucun vélo connecté.')}</p><p class="soft">${heartName ? `Cardio : ${esc(heartName)}` : 'Une ceinture cardio Bluetooth peut être ajoutée au vélo.'}</p><div class="row" style="margin-top:14px">${bike ? '<button id="off">Déconnecter le vélo</button>' : '<button class="go" id="connect">Connecter le vélo</button>'}<button id="hr" ${navigator.bluetooth ? '' : 'disabled'}>Ajouter une ceinture cardio</button></div></div>
+      <div><h2>Mes séances</h2><p id="copystate">${esc(copyText())}</p><div class="row" style="margin-top:14px"><button id="save">Enregistrer une copie sur cet appareil</button><button id="load">Reprendre une copie</button><input id="file" type="file" accept=".json,application/json" hidden>${vault ? '<button id="link">Copier le lien de récupération</button>' : ''}</div>${vault ? '<p class="soft" style="margin-top:10px"><small>Ce lien redonne toutes les séances sur un autre appareil. Il ouvre tes données : garde-le pour toi.</small></p>' : ''}${install ? '<div class="row" style="margin-top:12px"><button class="go" id="inst">Installer l’appli</button></div>' : ''}</div></div></section>
+      <section class="band" style="padding-top:0"><h2>Toi</h2><form id="pf"><div class="form">
       <label>Année de naissance<input id="birth" type="number" inputmode="numeric" min="1920" max="2015" value="${profile.birth || ''}"><small>Sert à estimer le pouls maximal.</small></label>
-      <label>Pouls maximal<input id="hrMax" type="number" inputmode="numeric" min="90" max="220" value="${profile.hrMax || ''}" placeholder="${maxHeart(profile) || ''}"><small>Laisse vide pour l’estimation selon l’âge.</small></label>
-      <label>Alerte de pouls<input id="hrAlert" type="number" inputmode="numeric" min="80" max="220" value="${profile.hrAlert || ''}"><small>L’appli prévient au-dessus. À fixer avec le médecin.</small></label>
-      <label>Puissance de référence, en watts<input id="ftp" type="number" inputmode="numeric" min="40" max="500" required value="${profile.ftp}"><small>Ce que tu pourrais tenir environ une heure. Toutes les cibles en dépendent.</small></label>
       <label>Objectif de la semaine, en minutes<input id="goal" type="number" inputmode="numeric" min="20" max="1500" required value="${profile.goal}"><small>L’OMS conseille au moins 150 minutes d’effort modéré.</small></label>
-      <label class="check"><input id="voice" type="checkbox" ${profile.voice ? 'checked' : ''}>Annoncer les étapes à voix haute</label></form></section>
-      <section class="band" style="padding-top:0"><div class="two"><div><h2>Appareils</h2><p>${esc(stateText() || 'Aucun vélo connecté.')}</p><p class="soft">${heartName ? `Cardio : ${esc(heartName)}` : 'Une ceinture cardio Bluetooth peut être ajoutée au vélo.'}</p><div class="row" style="margin-top:14px">${bike ? '<button id="off">Déconnecter le vélo</button>' : '<button class="go" id="connect">Connecter le vélo</button>'}<button id="hr" ${navigator.bluetooth ? '' : 'disabled'}>Ajouter une ceinture cardio</button></div></div>
-      <div><h2>Mes données</h2><p id="copystate">${esc(copyText())}</p><div class="row" style="margin-top:14px"><button id="save">Sauvegarder</button><button id="load">Restaurer</button><input id="file" type="file" accept=".json,application/json" hidden>${vault ? '<button id="link">Copier le lien de récupération</button>' : ''}</div>${vault ? '<p class="soft" style="margin-top:10px"><small>Ce lien redonne toutes les séances sur un autre appareil. Il ouvre tes données : garde-le pour toi.</small></p>' : ''}${install ? '<div class="row" style="margin-top:12px"><button class="go" id="inst">Installer l’appli</button></div>' : ''}</div></div></section>
+      <label>Alerte de pouls<input id="hrAlert" type="number" inputmode="numeric" min="80" max="220" value="${profile.hrAlert || ''}"><small>L’appli prévient au-dessus. À fixer avec le médecin.</small></label>
+      <label class="check"><input id="voice" type="checkbox" ${profile.voice ? 'checked' : ''}>Annoncer les étapes à voix haute</label></div>
+      <details><summary>Réglages avancés</summary><div class="form">
+      <label>Puissance de référence, en watts<input id="ftp" type="number" inputmode="numeric" min="40" max="500" required value="${profile.ftp}"><small>Ce que tu pourrais tenir environ une heure. Toutes les cibles en dépendent.</small></label>
+      <label>Pouls maximal<input id="hrMax" type="number" inputmode="numeric" min="90" max="220" value="${profile.hrMax || ''}" placeholder="${maxHeart(profile) || ''}"><small>Laisse vide pour l’estimation selon l’âge.</small></label></div></details></form></section>
       <section class="band" style="padding-top:0"><h2>Le vélo ne marche pas ?</h2><p>Ferme les autres applis de vélo, coupe puis rallume le Bluetooth, et approche-toi. Si rien ne change, copie ce rapport et envoie-le : il montre ce que dit la console.</p><div class="row" style="margin:14px 0"><button id="copy">Copier le rapport</button></div><details><summary>Voir le rapport</summary><pre>${esc(report())}</pre></details></section>`;
     $('#pf').onsubmit = e => e.preventDefault();
     $('#pf').onchange = async e => { const i = e.target; if (!i.checkValidity()) { i.reportValidity(); return; } await saveProfile({ [i.id]: i.type === 'checkbox' ? i.checked : +i.value || null, ...(i.id === 'ftp' ? { adj: 1 } : {}) }); toast('Enregistré', 1500); };
@@ -153,19 +159,25 @@ const pages = {
     const r = rides.find(r => r.id === id); if (!r) return pages.accueil();
     const s = r.sum, col = i => r.samples.map(x => x[i]), sm = a => a.map((_, i) => { const p = a.slice(Math.max(0, i - 4), i + 5).filter(v => v != null); return p.length ? p.reduce((x, y) => x + y, 0) / p.length : null; });
     const before = rides.filter(x => x.start < r.start), rec = [[60, 'sur une minute'], [300, 'sur 5 minutes'], [1200, 'sur 20 minutes']].filter(([k]) => before.length >= 3 && s.best?.[k] > Math.max(0, ...before.map(x => x.sum.best?.[k] || 0)));
-    const est = s.best?.[1200] ? Math.round(s.best[1200] * .95) : 0;
+    const wk = weeks(rides, 1)[0], est = s.best?.[1200] ? Math.round(s.best[1200] * .95) : 0;
     view.innerHTML = `<section class="band"><h1>${esc(rideName(r))}</h1><p class="soft" style="margin:8px 0 26px">${date(r.start, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} à ${new Date(r.start).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}${r.feel ? `. Ressenti : ${FEEL[r.feel].toLowerCase()}` : ''}</p>
-      ${statCells([['Durée', clock(s.secs)], ['Distance', s.km, 'km', 1], ['Puissance moyenne', s.avgW, 'W'], ['Cadence moyenne', s.avgCad, 'tr/min'], ['Pouls moyen', s.avgHr, 'bpm'], ['Pouls le plus haut', s.maxHr, 'bpm'], ['Calories, environ', s.kcal, 'kcal'], ['Charge', s.load]])}</section>
+      ${saved?.id === r.id ? `<div class="note done"><h2>${saved.auto ? 'Séance enregistrée automatiquement' : 'Bravo, séance enregistrée'}</h2><p class="copyline">${copyLine()}</p></div>` : ''}
+      ${statCells([['Durée', clock(s.secs)], ['Distance', s.km, 'km', 1], s.avgW ? ['Puissance moyenne', s.avgW, 'W'] : ['Cadence moyenne', s.avgCad, 'tr/min']])}
+      ${r.start >= monday(Date.now()) ? `<p class="goal">${wk.min >= profile.goal ? 'Objectif de la semaine atteint, bravo !' : `Encore ${profile.goal - wk.min} minutes pour ton objectif de la semaine.`}</p>` : ''}
+      ${r.feel ? '' : `<div class="rate"><h2>C’était comment ?</h2><p>Ta réponse règle les prochaines séances.</p><div class="feel">${FEEL.slice(1).map((f, i) => `<button data-f="${i + 1}">${f}</button>`).join('')}</div></div>`}
+      <details><summary>Voir les détails</summary>${statCells([s.avgW ? ['Cadence moyenne', s.avgCad, 'tr/min'] : ['', null], ['Pouls moyen', s.avgHr, 'bpm'], ['Pouls le plus haut', s.maxHr, 'bpm'], ['Calories, environ', s.kcal, 'kcal'], ['Effort total, en points', s.load]])}</details></section>
       <section class="band" style="padding-top:0"><div class="note">${rec.length ? `<p><b>Nouveau record</b> ${rec.map(x => x[1]).join(', ')}.</p>` : ''}<p>${s.load < 25 ? 'Séance légère : tu peux rouler demain sans souci.' : s.load < 60 ? 'Séance utile : une nuit de repos suffit en général.' : 'Grosse séance : garde un jour facile ou de repos derrière.'}</p>${s.drift != null ? `<p>${s.drift < 5 ? `Ton pouls est resté stable à effort égal (${nf(s.drift, 1)} % de dérive) : bonne endurance.` : `Ton pouls a monté de ${nf(s.drift, 1)} % à effort égal. C’est courant s’il fait chaud ou si tu bois peu ; sinon, l’endurance le fera baisser.`}</p>` : ''}${r.change ? `<p>${esc(r.change)}</p>` : ''}${est > profile.ftp ? `<p>Tes 20 meilleures minutes montrent que ta puissance de référence est plutôt de ${est} W (${profile.ftp} W aujourd’hui).</p><div class="row"><button class="go" id="ftpup">Passer à ${est} W</button></div>` : ''}</div></section>
       <section class="band" style="padding-top:0"><div class="two"><div>${s.avgW ? '<figure id="c1"></figure>' : ''}${s.avgHr ? '<figure id="c4"></figure>' : ''}</div><div>${s.avgCad ? '<figure id="c2"></figure>' : ''}${s.zones ? `<h3 style="margin-bottom:12px">Temps par effort, selon ${s.zoneBy === 'pouls' ? 'le pouls' : 'la puissance'}</h3><div class="zones">${ZONES.map((z, i) => `<div><span>${z.name}</span><i style="width:${s.zones[i] / Math.max(...s.zones) * 100}%;background:var(--z${i})"></i><span>${clock(s.zones[i])}</span></div>`).join('')}</div>` : ''}</div></div></section>
-      <section class="band" style="padding-top:0"><h2>Emporter cette séance</h2><p>Le fichier TCX s’importe dans Strava, Garmin Connect ou Intervals.icu. Le CSV s’ouvre dans Excel.</p><div class="row" style="margin-top:14px"><button id="tcx">Fichier TCX</button><button id="csv">Fichier CSV</button><button id="del">Supprimer</button></div></section>`;
+      <section class="band" style="padding-top:0"><h2>Emporter cette séance</h2><p>Le fichier TCX s’importe dans Strava, Garmin Connect ou Intervals.icu. Le CSV s’ouvre dans Excel.</p><div class="row" style="margin-top:14px"><button id="tcx">Fichier TCX</button><button id="csv">Fichier CSV</button></div></section>
+      <section class="band" style="padding-top:0"><button class="danger" id="del">Supprimer cette séance</button></section>`;
+    view.querySelectorAll('[data-f]').forEach(b => b.onclick = () => rate(r, +b.dataset.f));
     if (s.avgW) lineChart($('#c1'), { title: 'Puissance, en watts', values: sm(col(1)), unit: ' W', zero: true });
     if (s.avgCad) lineChart($('#c2'), { title: 'Cadence, en tours par minute', values: sm(col(2)), zero: true });
     if (s.avgHr) lineChart($('#c4'), { title: 'Pouls, en battements par minute', values: sm(col(4)), color: 'var(--red)' });
     const name = `velo-${new Date(r.start).toLocaleDateString('sv')}`;
     $('#tcx').onclick = () => download(name + '.tcx', tcx(r), 'application/vnd.garmin.tcx+xml'); $('#csv').onclick = () => download(name + '.csv', '\ufeff' + csv(r), 'text/csv');
     $('#ftpup')?.addEventListener('click', async () => { await saveProfile({ ftp: est, adj: 1 }); toast('Les prochaines cibles sont à jour.'); route(); });
-    $('#del').onclick = async () => { if (await ask('<div class="stack"><h2>Supprimer cette séance ?</h2><p>Elle ne pourra pas être récupérée.</p><div class="row"><button class="go" data-v="oui">Supprimer</button><button data-v="">Garder</button></div></div>') === 'oui') { await store.delRide(r.id); await store.set('deleted', [...(await store.get('deleted') || []), r.id]); await reload(); backup(); location.hash = 'progres'; } };
+    $('#del').onclick = async () => { if (await ask('<div class="stack"><h2>Supprimer cette séance ?</h2><p>Elle ne pourra pas être récupérée.</p><div class="row"><button class="go" data-v="">Garder</button><button class="danger" data-v="oui">Supprimer définitivement</button></div></div>') === 'oui') { await store.delRide(r.id); await store.set('deleted', [...(await store.get('deleted') || []), r.id]); await reload(); backup(); location.hash = 'progres'; } };
   },
 };
 const report = () => [`Navigateur : ${navigator.userAgent}`, `Bluetooth web : ${navigator.bluetooth ? 'oui' : 'non'}`, `État : ${bikeState}`, `Protocole : ${bike?.protocol || 'aucun'}`, ...(bike?.log || lastLog)].join('\n');
@@ -210,23 +222,33 @@ addEventListener('beforeunload', e => { if (ride?.secs > 60) e.preventDefault();
 function begin(workout, resumed) {
   ride = resumed || new Ride(workout); audio ||= globalThis.AudioContext ? new AudioContext() : null; audio?.resume(); lock(); speed = 1; connect.rerun?.();
   live.hidden = false; document.body.style.overflow = 'hidden';
-  live.innerHTML = `<div class="cue" id="cue"></div><div class="big"><div class="watt"><b id="w"></b><p id="hint"></p></div><div class="gauge" id="gauge"><i></i><u></u></div><div class="six" id="six"></div></div><div class="strip" id="strip"></div><footer><button id="again" hidden>Reconnecter</button>${ride.workout ? '<button id="skip">Étape suivante</button>' : ''}${DEMO ? '<button id="fast">Accélérer</button>' : ''}<button class="go" id="stop">Terminer</button></footer>`;
-  $('#stop').onclick = finish; $('#again').onclick = connect; let prev = null, alertAt = 0, lastT = performance.now(), acc = 0, praised = false;
-  $('#skip')?.addEventListener('click', () => { const s = ride.step; if (!s) return; ride.workout = { ...ride.workout, steps: ride.workout.steps.map((x, i) => i === s.i ? [x[0] - Math.ceil(s.left), x[1], s.level, x[3], x[4]] : x), skipped: true }; ride.workout.secs = ride.workout.steps.reduce((a, x) => a + x[0], 0); paint(); });
+  live.innerHTML = `<div class="cue" id="cue"></div><div class="big"><div class="watt"><b id="w"></b><p id="hint"></p><p id="aim"></p></div><div class="gauge" id="gauge"><i></i><u></u></div><div class="six" id="six"></div></div><div class="strip" id="strip"></div><footer><button id="again" hidden>Reconnecter</button>${ride.workout ? '<button id="skip">Étape suivante</button>' : ''}${DEMO ? '<button id="fast">Accélérer</button>' : ''}<button class="go" id="stop">Terminer</button></footer>`;
+  $('#stop').onclick = finish; $('#again').onclick = connect; let prev = null, alertAt = 0, low = 0, lastT = performance.now(), acc = 0, praised = false;
+  $('#skip')?.addEventListener('click', () => {
+    const s = ride.step, was = ride.workout, mine = ride; if (!s) return;
+    const steps = was.steps.map((x, i) => i === s.i ? [x[0] - Math.ceil(s.left), x[1], s.level, x[3], x[4]] : x); ride.workout = { ...was, steps, skipped: true, secs: steps.reduce((a, x) => a + x[0], 0) }; paint();
+    toast('Étape passée.', 6000, ['Annuler', () => { if (ride === mine) { ride.workout = was; paint(); } }]);
+  });
   $('#fast')?.addEventListener('click', e => { speed = speed > 1 ? 1 : 30; e.target.textContent = speed > 1 ? 'Vitesse normale' : 'Accélérer'; connect.rerun?.(); loop(); });
   const paint = () => {
-    const l = ride.live, s = ride.step, cue = $('#cue'), lost = bikeState === 'lost' || bikeState === 'off', w = l.watts;
-    const paused = !ride.moving; cue.classList.toggle('bad', lost); $('#again').hidden = bikeState !== 'off';
-    cue.innerHTML = lost ? `<b>Connexion perdue</b><span>Tes données sont gardées. ${bikeState === 'off' ? 'Appuie sur Reconnecter.' : 'On essaie de retrouver le vélo.'}</span>` : paused ? `<b>${ride.secs ? 'En pause' : 'Pédale pour démarrer'}</b><strong>${clock(ride.secs)}</strong><span>${ride.secs ? 'Pédale pour reprendre.' : 'Le chrono part tout seul.'}</span>`
+    const s = ride.step, cue = $('#cue'), lost = ['lost', 'off', 'connecting'].includes(bikeState), fresh = !lost && Date.now() - ride.last < 5000, l = fresh ? ride.live : {}, w = l.watts, off = bikeState === 'off';
+    const paused = !ride.moving; cue.classList.toggle('bad', lost); $('#again').hidden = !off; $('#again').className = off ? 'go' : ''; $('#stop').className = off ? '' : 'go'; if ($('#skip')) $('#skip').hidden = lost || !s;
+    cue.innerHTML = lost ? `<b>Connexion perdue</b><span>Ta séance est gardée. ${off ? 'Appuie sur Reconnecter.' : 'Je cherche le vélo, continue à pédaler.'}</span>` : paused ? `<b>${ride.secs ? 'En pause' : 'Pédale pour démarrer'}</b><strong>${clock(ride.secs)}</strong><span>${ride.secs ? 'Pédale pour reprendre.' : 'Le chrono part tout seul.'}</span>`
       : s ? `<b>${s.step[4]}</b><strong>${clock(s.left)}</strong><span>${s.next ? `Ensuite : ${s.next[4]}` : 'Dernière étape'}</span>` : `<b>${ride.workout ? 'Séance terminée, bravo' : 'Sortie libre'}</b><strong>${clock(ride.secs)}</strong><span>${ride.workout ? 'Tu peux continuer ou terminer.' : ''}</span>`;
     const main = w != null ? [Math.round(w), 'watts'] : l.cadence != null ? [Math.round(l.cadence), 'tr/min'] : ['–', '']; $('#w').innerHTML = `${main[0]}<small>${main[1]}</small>`;
-    const lvl = s?.level, z = ZONES[zoneOf(s ? lvl : (w || 0) / profile.ftp)], g = $('#gauge'), show = w != null; g.hidden = !show; let hint = '';
-    if (s) { const [a, b] = target(lvl, profile); hint = show ? `Vise ${a} à ${b} W. ${paused ? '' : w < a ? 'Un peu plus fort' : w > b ? 'Doucement' : 'C’est parfait'}` : `Effort ${z.effort}. ${z.say}.`;
-      const max = profile.ftp * 1.5, pc = v => Math.min(100, v / max * 100); g.firstChild.style.left = pc(a) + '%'; g.firstChild.style.width = pc(b) - pc(a) + '%'; g.firstChild.style.background = 'var(--z1)'; g.lastChild.style.left = pc(w || 0) + '%';
-    } else { hint = show ? `${z.name}. ${z.say}.` : ''; const pc = Math.min(100, (w || 0) / profile.ftp / 1.5 * 100); g.firstChild.style.left = 0; g.firstChild.style.width = pc + '%'; g.firstChild.style.background = `var(--z${zoneOf((w || 0) / profile.ftp)})`; g.lastChild.style.left = pc + '%'; }
+    const lvl = s?.level, z = ZONES[zoneOf(s ? lvl : (w || 0) / profile.ftp)], g = $('#gauge'), show = w != null; g.hidden = !show; let hint = '', aim = '', ok = false;
+    if (s) {
+      const [a, b] = target(lvl, profile), pc = v => Math.min(100, v / (a + b) * 100); // la cible est toujours au milieu
+      if (paused) low = 0; else if (show) low = w < a ? low + 1 / speed : 0;
+      ok = show && !paused && w >= a && w <= b;
+      hint = !show || paused ? '' : low >= 10 ? (l.cadence < s.step[3] - 5 ? 'Pédale un peu plus vite' : 'Augmente un peu la résistance') : w < a ? 'Un peu plus fort' : w > b ? 'Doucement' : 'C’est parfait';
+      aim = show ? `Vise ${a} à ${b} watts` : lost ? '' : `Effort ${z.effort}. ${z.say}.`;
+      g.firstChild.style.left = pc(a) + '%'; g.firstChild.style.width = pc(b) - pc(a) + '%'; g.firstChild.style.background = 'var(--z3)'; g.lastChild.style.left = pc(w || 0) + '%';
+    } else { hint = show ? z.name : ''; aim = show ? `${z.say}.` : ''; const pc = Math.min(100, (w || 0) / profile.ftp / 1.5 * 100); g.firstChild.style.left = 0; g.firstChild.style.width = pc + '%'; g.firstChild.style.background = `var(--z${zoneOf((w || 0) / profile.ftp)})`; g.lastChild.style.left = pc + '%'; }
     const hot = profile.hrAlert && l.heart > profile.hrAlert; if (hot) { hint = `Pouls à ${l.heart} : lève le pied`; if (Date.now() - alertAt > 30000) { alertAt = Date.now(); beep(440, .5); speak('Pouls élevé, lève le pied'); } }
-    $('#hint').textContent = hint;
-    $('#six').innerHTML = [[w != null ? 'tr/min' : null, l.cadence, s ? `vise ${s.step[3]}` : ''], ['km/h', ride.speed, '', 1], ['pouls', l.heart], [ride.workout ? 'durée' : null, clock(ride.secs)], ['km', ride.km, '', 2], ['résistance', l.resistance], ['kcal', w != null ? ride.kj : null]].filter(x => x[0] && x[1] != null).slice(0, 6).map(([n, v, x, d]) => `<div><b>${typeof v === 'number' ? nf(v, d || 0) : v}</b><span>${n}${x ? `, ${x}` : ''}</span></div>`).join('');
+    $('#hint').textContent = hint; $('#aim').textContent = aim; $('.big').classList.toggle('ok', ok && !hot);
+    const dash = v => fresh ? v : '–';
+    $('#six').innerHTML = [[w != null || !fresh ? 'tours/min' : null, dash(l.cadence)], ['pouls', l.heart], [ride.workout ? 'durée' : null, clock(ride.secs)], ['km/h', dash(ride.speed), 1], ['résistance', l.resistance], ['km', ride.km, 2]].filter(x => x[0] && x[1] != null).slice(0, 4).map(([n, v, d]) => `<div><b>${typeof v === 'number' ? nf(v, d || 0) : v}</b><span>${n}</span></div>`).join('');
     if (ride.workout) $('#strip').innerHTML = profileSvg(ride.workout, ride.secs);
   };
   const loop = () => {
@@ -237,21 +259,30 @@ function begin(workout, resumed) {
       if (moved && s && s.i !== prev) { prev = s.i; beep(1100, .25); speak(`${s.step[4]}. ${clockSay(s.step[0])}.${ride.live.watts != null ? ` Vise ${target((s.step[1] + s.step[2]) / 2, profile).join(' à ')} watts.` : ''}`); }
       else if (moved && s?.next && s.left <= 3 && speed === 1) beep();
       if (ride.finished && !praised) { praised = true; speak('Séance terminée, bravo.'); }
-      if (ride.secs % 10 === 0 && moved) draft(); paint();
+      if (ride.secs % 10 === 0 && moved) draft();
+      if (ride.idle >= 300) { if (dlg.open) dlg.close(''); if (ride.secs < 60) { leave().then(route); toast('Séance fermée après cinq minutes d’arrêt.'); } else save(true); return; }
+      paint();
     }, 1000 / speed);
   };
   loop(); paint();
 }
 const clockSay = s => s % 60 ? `${s} secondes` : s === 60 ? 'une minute' : `${s / 60} minutes`;
 
+let saved = null;
 async function finish() {
-  const r = ride;
-  if (r.secs < 60) { if (await ask('<div class="stack"><h2>Arrêter là ?</h2><p>Moins d’une minute : la séance ne sera pas gardée.</p><div class="row"><button class="go" data-v="oui">Arrêter</button><button data-v="">Continuer</button></div></div>') === 'oui') { await leave(); route(); } return; }
-  const v = await ask(`<div class="stack"><h2>C’était comment ?</h2><p>Ta réponse règle les prochaines séances.</p><div class="feel">${FEEL.slice(1).map((f, i) => `<button data-v="${i + 1}">${f}</button>`).join('')}</div><button data-v="">Continuer à rouler</button></div>`);
-  if (!v) return; const feel = +v, w = r.workout;
-  const rec = { id: r.start, start: r.start, workout: w?.id || null, feel, ftp: profile.ftp, samples: r.samples, sum: summarize(r.samples, profile, feel) };
-  if (w && rec.sum.avgW) { const done = w.skipped ? .8 : Math.min(1, r.secs / w.secs), adj = adapt(profile.adj, feel, done); if (adj !== profile.adj) { const up = adj > profile.adj; rec.change = `Prochaines cibles ${up ? 'un peu plus hautes' : 'un peu plus basses'}, car tu as trouvé la séance ${FEEL[feel].toLowerCase()}.`; await saveProfile({ adj }); } }
-  await store.putRides([rec]); await leave(); await reload(); backup(); location.hash = `bilan-${rec.id}`;
+  if (ride.secs < 60) { if (await ask('<div class="stack"><h2>Arrêter là ?</h2><p>Moins d’une minute : la séance ne sera pas gardée.</p><div class="feel"><button class="go" data-v="">Continuer à rouler</button><button data-v="oui">Arrêter</button></div></div>') === 'oui' && ride) { await leave(); route(); } return; }
+  if (await ask(`<div class="stack"><h2>Terminer la séance ?</h2><p>Tu as roulé ${clock(ride.secs)}.</p><div class="feel"><button class="go" data-v="">Continuer à rouler</button><button data-v="oui">Terminer et enregistrer</button></div></div>`) === 'oui' && ride) save();
+}
+async function save(auto = false) {
+  const r = ride, w = r.workout; clearInterval(timer);
+  await store.putRides([{ id: r.start, start: r.start, workout: w?.id || null, feel: 0, done: w ? w.skipped ? .8 : Math.min(1, r.secs / w.secs) : null, ftp: profile.ftp, samples: r.samples, sum: summarize(r.samples, profile, 0) }]);
+  saved = { id: r.start, auto }; await leave(); await reload(); backup(); location.hash = `bilan-${r.start}`;
+}
+// Le ressenti est donné sur le bilan ; il part dans la copie à part, car une séance copiée n'est jamais modifiée.
+async function rate(r, feel) {
+  felt(r, feel); const w = byId(r.workout);
+  if (w && r.sum.avgW && r === rides.at(-1)) { const adj = adapt(profile.adj, feel, r.done ?? Math.min(1, r.sum.secs / w.secs)); if (adj !== profile.adj) { r.change = `Prochaines cibles ${adj > profile.adj ? 'un peu plus hautes' : 'un peu plus basses'}, car tu as trouvé la séance ${FEEL[feel].toLowerCase()}.`; await saveProfile({ adj }); } }
+  await store.putRides([r]); await store.set('feels', { ...await store.get('feels'), [r.id]: feel }); backup(); route(); toast(r.change || 'Merci, c’est noté.');
 }
 async function leave() { clearInterval(timer); ride = null; speed = 1; connect.rerun?.(); live.hidden = true; live.innerHTML = ''; document.body.style.overflow = ''; wake?.release?.().catch(() => {}); globalThis.speechSynthesis?.cancel(); await store.set('draft', null); }
 
