@@ -13,3 +13,5 @@
 **Garder l'écran allumé** pendant la séance : l'appli s'en charge, il faut seulement la laisser au premier plan.
 
 **Si le vélo ne répond pas** : Réglages, puis **Copier le rapport**, et l'envoyer par message.
+
+**Copie en ligne** : ouvrir une fois le lien personnel reçu. Ensuite, chaque séance est copiée toute seule. Sur un nouveau téléphone, rouvrir ce même lien redonne tout l'historique. Ne pas partager ce lien.

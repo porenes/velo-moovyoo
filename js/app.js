@@ -4,6 +4,7 @@ import { Store } from './store.js';
 import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks } from './metrics.js';
 import { WORKOUTS, byId, stepAt, target, suggest, adapt } from './workouts.js';
 import { tcx, csv, readBackup } from './export.js';
+import { Vault, sync, readKey } from './sync.js';
 
 const $ = s => document.querySelector(s), view = $('#view'), live = $('#live'), dlg = $('#dlg');
 const DEMO = new URLSearchParams(location.search).has('demo');
@@ -16,7 +17,35 @@ const store = new Store(DEMO ? 'mon-velo-demo' : 'mon-velo');
 let rides = [], profile = { ftp: 110, adj: 1, goal: 150, voice: true }, bike = null, bikeState = 'off', heartName = null, ride = null, install = null, wake = null, timer = null, speed = 1, stopDemo = null, lastLog = [];
 
 const toast = (m, ms = 5000) => { $('#toast').textContent = m; clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').textContent = '', ms); };
-const saveProfile = p => { profile = { ...profile, ...p }; return store.set('profile', profile); };
+const saveProfile = async p => { profile = { ...profile, ...p, at: Date.now() }; await store.set('profile', profile); backup(); };
+// Copie en ligne : après chaque séance, à l'ouverture et au retour du réseau. Un échec ne bloque jamais l'appli.
+let vault = null, copy = { state: 'off' }, copying = false, again = false;
+const copyText = () => ({ off: 'La copie en ligne n’est pas activée : tout est seulement sur cet appareil. Fais une sauvegarde de temps en temps.', run: 'Copie en ligne en cours…', ok: `Copie en ligne à jour : ${copy.total} séance${copy.total > 1 ? 's' : ''}, ${copy.at ? new Date(copy.at).toLocaleString('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : ''}. Elle se fait toute seule après chaque séance.`, wait: 'Copie en ligne en attente d’internet. Tes séances sont bien sur cet appareil, l’appli réessaiera toute seule.', bad: 'La copie en ligne est refusée. Tes séances sont bien sur cet appareil : fais une sauvegarde et préviens la personne qui a installé l’appli.' })[copy.state];
+const setCopy = c => { copy = { ...copy, ...c }; const e = $('#copystate'); if (e) e.textContent = copyText(); };
+async function backup() {
+  if (!vault) return; if (copying) { again = true; return; }
+  copying = true; setCopy({ state: 'run' });
+  try {
+    const first = !await store.get('synced'), at = profile.at || 0, deleted = await store.get('deleted') || [], restored = await store.get('restored') || [];
+    const r = await sync(vault, { rides, deleted, restored, first, profile });
+    if (r.profile && (profile.at || 0) === at) { profile = { ...profile, ...r.profile }; await store.set('profile', profile); }
+    const got = readBackup(JSON.stringify({ app: 'mon-velo', rides: r.got }), profile), gone = rides.filter(x => r.deleted.includes(x.id));
+    if (got.length) await store.putRides(got); for (const x of gone) await store.delRide(x.id);
+    await store.set('deleted', [...new Set([...r.deleted, ...(await store.get('deleted') || []).filter(id => !deleted.includes(id))])]);
+    await store.set('restored', (await store.get('restored') || []).filter(id => !restored.includes(id)));
+    const ok = { total: r.total, at: Date.now() }; await store.set('synced', ok); setCopy({ state: 'ok', ...ok });
+    if (got.length || gone.length || r.profile) { await reload(); if (!ride && !dlg.open) route(); }
+    if (got.length) toast(`${got.length} séance${got.length > 1 ? 's' : ''} récupérée${got.length > 1 ? 's' : ''} depuis la copie en ligne`);
+  } catch (e) { console.warn('copie', e); setCopy({ state: e.status === 401 ? 'bad' : 'wait' }); }
+  copying = false; if (again) { again = false; backup(); }
+}
+async function openVault() {
+  if (DEMO) return; const m = location.hash.startsWith('#copie-') && readKey(location.hash); let key = await store.get('key');
+  if (location.hash.startsWith('#copie-')) history.replaceState(null, '', location.pathname);
+  if (m && m !== key && (!key || await ask('<div class="stack"><h2>Changer de copie en ligne ?</h2><p>Cet appareil en utilise déjà une autre.</p><div class="row"><button class="go" data-v="">Garder l’actuelle</button><button data-v="oui">Changer</button></div></div>') === 'oui')) { key = m; await store.set('key', key); await store.set('synced', null); }
+  if (key) { vault = await new Vault(key).open(); copy = { ...copy, ...await store.get('synced') }; if (!m) backup(); else { await backup(); toast(copy.state === 'ok' ? 'La copie en ligne est activée.' : copyText(), 8000); } }
+}
+addEventListener('online', () => backup());
 const ask = html => new Promise(ok => { dlg.innerHTML = html; dlg.returnValue = ''; dlg.showModal(); dlg.onclose = () => ok(dlg.returnValue); dlg.querySelectorAll('[data-v]').forEach(b => b.onclick = () => dlg.close(b.dataset.v)); });
 function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
 
@@ -102,15 +131,16 @@ const pages = {
       <label>Objectif de la semaine, en minutes<input id="goal" type="number" inputmode="numeric" min="20" max="1500" required value="${profile.goal}"><small>L’OMS conseille au moins 150 minutes d’effort modéré.</small></label>
       <label class="check"><input id="voice" type="checkbox" ${profile.voice ? 'checked' : ''}>Annoncer les étapes à voix haute</label></form></section>
       <section class="band" style="padding-top:0"><div class="two"><div><h2>Appareils</h2><p>${esc(stateText() || 'Aucun vélo connecté.')}</p><p class="soft">${heartName ? `Cardio : ${esc(heartName)}` : 'Une ceinture cardio Bluetooth peut être ajoutée au vélo.'}</p><div class="row" style="margin-top:14px">${bike ? '<button id="off">Déconnecter le vélo</button>' : '<button class="go" id="connect">Connecter le vélo</button>'}<button id="hr" ${navigator.bluetooth ? '' : 'disabled'}>Ajouter une ceinture cardio</button></div></div>
-      <div><h2>Mes données</h2><p>Tout reste sur cet appareil. Fais une sauvegarde de temps en temps, ou pour passer sur un autre appareil.</p><div class="row" style="margin-top:14px"><button id="save">Sauvegarder</button><button id="load">Restaurer</button><input id="file" type="file" accept=".json,application/json" hidden></div>${install ? '<div class="row" style="margin-top:12px"><button class="go" id="inst">Installer l’appli</button></div>' : ''}</div></div></section>
+      <div><h2>Mes données</h2><p id="copystate">${esc(copyText())}</p><div class="row" style="margin-top:14px"><button id="save">Sauvegarder</button><button id="load">Restaurer</button><input id="file" type="file" accept=".json,application/json" hidden>${vault ? '<button id="link">Copier le lien de récupération</button>' : ''}</div>${vault ? '<p class="soft" style="margin-top:10px"><small>Ce lien redonne toutes les séances sur un autre appareil. Il ouvre tes données : garde-le pour toi.</small></p>' : ''}${install ? '<div class="row" style="margin-top:12px"><button class="go" id="inst">Installer l’appli</button></div>' : ''}</div></div></section>
       <section class="band" style="padding-top:0"><h2>Le vélo ne marche pas ?</h2><p>Ferme les autres applis de vélo, coupe puis rallume le Bluetooth, et approche-toi. Si rien ne change, copie ce rapport et envoie-le : il montre ce que dit la console.</p><div class="row" style="margin:14px 0"><button id="copy">Copier le rapport</button></div><details><summary>Voir le rapport</summary><pre>${esc(report())}</pre></details></section>`;
     $('#pf').onsubmit = e => e.preventDefault();
     $('#pf').onchange = async e => { const i = e.target; if (!i.checkValidity()) { i.reportValidity(); return; } await saveProfile({ [i.id]: i.type === 'checkbox' ? i.checked : +i.value || null, ...(i.id === 'ftp' ? { adj: 1 } : {}) }); toast('Enregistré', 1500); };
     $('#connect')?.addEventListener('click', connect); $('#off')?.addEventListener('click', () => { bike.close(); lastLog = bike.log; bike = null; route(); });
     $('#hr').onclick = async () => { try { heartName = await connectHeart(h => { ride?.data({ heart: h }); }); route(); } catch (e) { if (e.name !== 'NotFoundError') toast('Ceinture introuvable. Mets-la sur toi, puis réessaie.'); } };
     $('#save').onclick = () => download(`mon-velo-${new Date().toLocaleDateString('sv')}.json`, JSON.stringify({ app: 'mon-velo', version: 1, profile, rides: rides.map(({ sum, ...r }) => r) }), 'application/json');
+    $('#link')?.addEventListener('click', async () => { const l = `${location.origin}${location.pathname}#copie-${vault.key}`; try { await navigator.clipboard.writeText(l); toast('Lien copié. Garde-le dans un endroit sûr.'); } catch { ask(`<div class="stack"><h2>Lien de récupération</h2><p style="overflow-wrap:anywhere">${esc(l)}</p><button data-v="">Fermer</button></div>`); } });
     $('#load').onclick = () => $('#file').click();
-    $('#file').onchange = async e => { try { const rs = readBackup(await e.target.files[0].text(), profile); await store.putRides(rs); await reload(); toast(`${rs.length} séances restaurées`); route(); } catch (x) { toast(x instanceof SyntaxError ? 'Ce fichier est illisible.' : x.message); } };
+    $('#file').onchange = async e => { try { const rs = readBackup(await e.target.files[0].text(), profile); await store.putRides(rs); await store.set('restored', [...(await store.get('restored') || []), ...rs.map(r => r.id)]); await reload(); backup(); toast(`${rs.length} séances restaurées`); route(); } catch (x) { toast(x instanceof SyntaxError ? 'Ce fichier est illisible.' : x.message); } };
     $('#inst')?.addEventListener('click', async () => { install.prompt(); await install.userChoice; install = null; route(); });
     $('#copy').onclick = async () => { try { await navigator.clipboard.writeText(report()); toast('Rapport copié. Colle-le dans un message.'); } catch { toast('Copie refusée : ouvre « Voir le rapport » et sélectionne le texte.'); } };
   },
@@ -130,7 +160,7 @@ const pages = {
     const name = `velo-${new Date(r.start).toLocaleDateString('sv')}`;
     $('#tcx').onclick = () => download(name + '.tcx', tcx(r), 'application/vnd.garmin.tcx+xml'); $('#csv').onclick = () => download(name + '.csv', '\ufeff' + csv(r), 'text/csv');
     $('#ftpup')?.addEventListener('click', async () => { await saveProfile({ ftp: est, adj: 1 }); toast('Les prochaines cibles sont à jour.'); route(); });
-    $('#del').onclick = async () => { if (await ask('<div class="stack"><h2>Supprimer cette séance ?</h2><p>Elle ne pourra pas être récupérée.</p><div class="row"><button class="go" data-v="oui">Supprimer</button><button data-v="">Garder</button></div></div>') === 'oui') { await store.delRide(r.id); await reload(); location.hash = 'progres'; } };
+    $('#del').onclick = async () => { if (await ask('<div class="stack"><h2>Supprimer cette séance ?</h2><p>Elle ne pourra pas être récupérée.</p><div class="row"><button class="go" data-v="oui">Supprimer</button><button data-v="">Garder</button></div></div>') === 'oui') { await store.delRide(r.id); await store.set('deleted', [...(await store.get('deleted') || []), r.id]); await reload(); backup(); location.hash = 'progres'; } };
   },
 };
 const report = () => [`Navigateur : ${navigator.userAgent}`, `Bluetooth web : ${navigator.bluetooth ? 'oui' : 'non'}`, `État : ${bikeState}`, `Protocole : ${bike?.protocol || 'aucun'}`, ...(bike?.log || lastLog)].join('\n');
@@ -139,7 +169,7 @@ function route() {
   b ? pages.bilan(+b[1]) : (Object.hasOwn(pages, h) && h !== 'bilan' ? pages[h] : pages.accueil)();
   document.querySelectorAll('#nav a').forEach(a => a.hash === '#' + (b ? 'progres' : h) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
 }
-addEventListener('hashchange', () => { route(); scrollTo(0, 0); view.focus({ preventScroll: true }); });
+addEventListener('hashchange', async () => { if (!ride && location.hash.startsWith('#copie-')) await openVault(); route(); scrollTo(0, 0); view.focus({ preventScroll: true }); });
 const reload = async () => { rides = (await store.rides()).sort((a, b) => a.start - b.start); };
 
 async function detail(w) {
@@ -216,7 +246,7 @@ async function finish() {
   if (!v) return; const feel = +v, w = r.workout;
   const rec = { id: r.start, start: r.start, workout: w?.id || null, feel, ftp: profile.ftp, samples: r.samples, sum: summarize(r.samples, profile, feel) };
   if (w && rec.sum.avgW) { const done = w.skipped ? .8 : Math.min(1, r.secs / w.secs), adj = adapt(profile.adj, feel, done); if (adj !== profile.adj) { const up = adj > profile.adj; rec.change = `Prochaines cibles ${up ? 'un peu plus hautes' : 'un peu plus basses'}, car tu as trouvé la séance ${FEEL[feel].toLowerCase()}.`; await saveProfile({ adj }); } }
-  await store.putRides([rec]); await leave(); await reload(); location.hash = `bilan-${rec.id}`;
+  await store.putRides([rec]); await leave(); await reload(); backup(); location.hash = `bilan-${rec.id}`;
 }
 async function leave() { clearInterval(timer); ride = null; speed = 1; connect.rerun?.(); live.hidden = true; live.innerHTML = ''; document.body.style.overflow = ''; wake?.release?.().catch(() => {}); globalThis.speechSynthesis?.cancel(); await store.set('draft', null); }
 
@@ -240,10 +270,10 @@ addEventListener('beforeinstallprompt', e => { e.preventDefault(); install = e; 
   try { await store.open(); } catch { view.innerHTML = '<section class="band"><h1>Stockage bloqué</h1><p>Sors de la navigation privée pour que l’appli puisse garder tes séances.</p></section>'; return; }
   navigator.storage?.persist?.(); Object.assign(profile, await store.get('profile')); await reload();
   if (DEMO && !rides.length) { await seedDemo(); await reload(); }
-  route(); if (!profile.ready) { await welcome(); route(); }
+  route(); await openVault(); route(); if (!profile.ready) { await welcome(); route(); }
   const d = await store.get('draft');
   if (d?.samples?.length >= 60 && !rides.some(r => r.id === d.start)) {
-    const w = byId(d.workout); await store.putRides([{ id: d.start, start: d.start, workout: d.workout, feel: 0, ftp: profile.ftp, samples: d.samples, sum: summarize(d.samples, profile, 0) }]); await store.set('draft', null); await reload(); route(); toast(`Séance interrompue retrouvée et enregistrée${w ? ` : ${w.name}` : ''}.`, 8000);
+    const w = byId(d.workout); await store.putRides([{ id: d.start, start: d.start, workout: d.workout, feel: 0, ftp: profile.ftp, samples: d.samples, sum: summarize(d.samples, profile, 0) }]); await store.set('draft', null); await reload(); backup(); route(); toast(`Séance interrompue retrouvée et enregistrée${w ? ` : ${w.name}` : ''}.`, 8000);
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
