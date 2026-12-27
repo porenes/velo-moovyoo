@@ -89,7 +89,7 @@ const GLOW = [`${COMMON} layout(location=0) in vec2 q; layout(location=1) in vec
 export class Route3D {
   constructor(canvas, state, onScene = () => {}, onFail = () => {}) {
     const g = this.g = canvas.getContext('webgl2', { antialias: true, alpha: false, stencil: true, powerPreference: 'low-power' }); if (!g) throw new Error('WebGL2 absent');
-    Object.assign(this, { canvas, state, onScene, onFail, pos: 40, v: 0, grade: 0, time: 0, last: 0, q: 1.5, ms: 0, seen: 0, fade: 0, atlas: null, ready: null, still: matchMedia('(prefers-reduced-motion:reduce)').matches });
+    Object.assign(this, { canvas, state, onScene, onFail, pos: 40, v: 0, grade: 0, time: 0, last: 0, q: 1.5, seen: 0, fade: 0, atlas: null, ready: null, still: matchMedia('(prefers-reduced-motion:reduce)').matches });
     this.P = Object.fromEntries(Object.entries({ sky: SKY, ground: GROUND, plant: PLANT, house: HOUSE, flake: FLAKE, glow: GLOW }).map(([k, s]) => [k, this.program(k, ...s)]));
     const N = new Uint8Array(65536 * 4), r = seeded(7); for (let i = 0; i < N.length; i++) N[i] = r() * 256; this.N = this.texture(256, 256, N, g.REPEAT);
     this.meshes(); g.enable(g.DEPTH_TEST);
@@ -133,7 +133,8 @@ export class Route3D {
   stop() { this.gone = true; cancelAnimationFrame(this.id); this.ro.disconnect(); this.g.getExtension('WEBGL_lose_context')?.loseContext(); }
   fit() { const d = Math.min(this.q, devicePixelRatio || 1); this.W = this.canvas.clientWidth; this.H = this.canvas.clientHeight; this.canvas.width = Math.max(1, Math.round(this.W * d)); this.canvas.height = Math.max(1, Math.round(this.H * d)); }
   pace(gap) { // baisse la finesse si l'appareil peine, puis renonce au profit du dessin simple
-    if (this.still || gap > 400) return; if (++this.seen < 25) return; this.ms = this.ms ? this.ms * .95 + gap * .05 : gap; if (this.seen % 60) return; if (this.ms > 48) { if (this.q > .7) { this.q = Math.max(.65, this.q * .75); this.fit(); this.ms = 0; this.seen = 0; } else if (this.ms > 85) this.onFail(); }
+    if (this.still || !this.key || this.busy || gap > 3000) return; if (++this.seen < 5) return; this.sum = (this.sum || 0) + gap; if (this.sum < 2000) return;
+    const ms = this.sum / (this.seen - 4); this.sum = 0; this.seen = 0; if (ms <= 50) return; if (ms > 130 || this.q <= .8) this.onFail(); else { this.q = Math.max(.8, Math.min(this.q, devicePixelRatio || 1) * .7); this.fit(); }
   }
   load() { if (this.atlas) this.g.deleteTexture(this.atlas.tex); this.atlas = this.ready; this.ready = null; this.key = this.atlas.key; this.plant(); this.onScene(NAMES[this.key]); }
   tick(dt) {
