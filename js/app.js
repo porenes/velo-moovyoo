@@ -1,7 +1,7 @@
 import { Bike, connectHeart } from './ble.js';
 import { Ride } from './ride.js';
 import { Store } from './store.js';
-import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks, monday } from './metrics.js';
+import { ZONES, zoneOf, maxHeart, summarize, fitness, weeks, monday, dayKey, span, compare } from './metrics.js';
 import { WORKOUTS, byId, stepAt, target, suggest, adapt } from './workouts.js';
 import { tcx, csv, readBackup } from './export.js';
 import { Vault, sync, readKey } from './sync.js';
@@ -22,7 +22,7 @@ const saveProfile = async p => { profile = { ...profile, ...p, at: Date.now() };
 let vault = null, copy = { state: 'off' }, copying = false, again = false;
 const copyText = () => ({ off: 'La copie en ligne n’est pas activée : tout est seulement sur cet appareil. Fais une sauvegarde de temps en temps.', run: 'Copie en ligne en cours…', ok: `Copie en ligne à jour : ${copy.total} séance${copy.total > 1 ? 's' : ''}, ${copy.at ? new Date(copy.at).toLocaleString('fr-FR', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : ''}. Elle se fait toute seule après chaque séance.`, wait: 'Copie en ligne en attente d’internet. Tes séances sont bien sur cet appareil, l’appli réessaiera toute seule.', bad: 'La copie en ligne est refusée. Tes séances sont bien sur cet appareil : fais une sauvegarde et préviens la personne qui a installé l’appli.' })[copy.state];
 const setCopy = c => { copy = { ...copy, ...c }; const e = $('#copystate'); if (e) e.textContent = copyText(); document.querySelectorAll('.copyline').forEach(e => e.innerHTML = copyLine()); };
-const copyLine = () => ({ ok: 'Copie en ligne à jour.', run: 'Copie en ligne en cours…', wait: 'Copie en ligne dès le retour d’internet.', off: 'Gardé seulement sur cet appareil. <a href="#reglages">En savoir plus</a>', bad: '<b>La copie en ligne ne marche plus.</b> <a href="#reglages">Voir pourquoi</a>' })[copy.state];
+const copyLine = () => ({ ok: 'Copie en ligne à jour.', run: 'Copie en ligne en cours…', wait: 'Copie en ligne dès le retour d’internet.', off: 'Seulement sur cet appareil, sans copie en ligne. <a href="#reglages">En savoir plus</a>', bad: '<b>La copie en ligne ne marche plus.</b> <a href="#reglages">Voir pourquoi</a>' })[copy.state];
 async function backup() {
   if (!vault) return; if (copying) { again = true; return; }
   copying = true; setCopy({ state: 'run' });
@@ -106,13 +106,34 @@ let seen = new Ride(null);
 const nowHtml = () => { const l = Date.now() - seen.last < 5000 ? seen.live : {}, v = (n, x, d = 0) => `<div><b>${nf(x, d)}</b><span>${n}</span></div>`; return v('watts', l.watts == null ? null : Math.round(l.watts)) + v('tours par minute', l.cadence == null ? null : Math.round(l.cadence)) + v('km/h', l.watts == null && l.cadence == null && l.speed == null ? null : seen.speed, 1) + (l.resistance != null ? v('résistance', l.resistance) : '') + (l.heart ? v('pouls', l.heart) : ''); };
 const showNow = () => { const e = $('#now'); if (e && !ride) e.innerHTML = nowHtml(); };
 setInterval(showNow, 1000);
+// Historique : un mois à la fois, le calendrier puis les séances.
+let month = null;
+function monthHtml() {
+  const a = new Date(month), b = new Date(a.getFullYear(), a.getMonth() + 1, 1), t = span(rides, a.getTime(), b.getTime()), days = new Date(b - 1).getDate(), today = dayKey(Date.now()), by = Map.groupBy ? Map.groupBy(t.rides, x => new Date(x.start).getDate()) : t.rides.reduce((m, x) => { const d = new Date(x.start).getDate(); m.has(d) ? m.get(d).push(x) : m.set(d, [x]); return m; }, new Map());
+  const cells = Array.from({ length: days }, (_, i) => { const d = i + 1, rs = by.get(d), day = new Date(a.getFullYear(), a.getMonth(), d), now = dayKey(day) === today ? ' class="today"' : ''; if (!rs) return `<span${now}>${d}</span>`; const min = Math.max(1, Math.round(rs.reduce((x, q) => x + q.sum.secs, 0) / 60)); return `<a href="#bilan-${rs.at(-1).id}"${now} aria-label="${date(day, { day: 'numeric', month: 'long' })}, ${min} minutes"><b>${d}</b><small>${min < 60 ? `${min} min` : `${min / 60 | 0} h ${String(min % 60).padStart(2, '0')}`}</small></a>`; });
+  const list = [...t.rides].reverse(), name = date(a, { month: 'long', year: 'numeric' }), first = new Date(rides[0].start), n = new Date();
+  return `<div class="month"><button id="prev" aria-label="Mois précédent" ${a <= first ? 'disabled' : ''}>‹</button><h2 aria-live="polite">${name[0].toUpperCase() + name.slice(1)}</h2><button id="next" aria-label="Mois suivant" ${b > n ? 'disabled' : ''}>›</button></div>
+    <p class="sum">${t.n ? `<b>${t.n} séance${t.n > 1 ? 's' : ''}</b>, ${nf(t.min)} minutes, ${nf(t.km)} km` : 'Pas de séance ce mois-là.'}</p>
+    <div class="cal" style="--first:${(a.getDay() + 6) % 7 + 1}">${['L', 'M', 'M', 'J', 'V', 'S', 'D'].map(x => `<i aria-hidden="true">${x}</i>`).join('')}${cells.join('')}</div>
+    ${rideItems(list.slice(0, 5))}${list.length > 5 ? `<details><summary>Voir les ${list.length - 5} autres séances du mois</summary>${rideItems(list.slice(5))}</details>` : ''}`;
+}
+function showMonth(by = 0) {
+  if (!month) { const d = new Date(rides.at(-1).start); month = new Date(d.getFullYear(), d.getMonth(), 1).getTime(); }
+  if (by) { const d = new Date(month); d.setMonth(d.getMonth() + by); month = d.getTime(); }
+  $('#month').innerHTML = monthHtml(); $('#prev').onclick = () => { showMonth(-1); ($('#prev').disabled ? $('#next') : $('#prev')).focus(); }; $('#next').onclick = () => { showMonth(1); ($('#next').disabled ? $('#prev') : $('#next')).focus(); };
+}
+function compareHtml() {
+  const { now, before } = compare(rides); if (!before.n) return '<p>La comparaison avec les semaines d’avant arrivera après un mois de séances.</p>';
+  const row = (label, a, b, u) => { if (a == null || b == null) return ''; const d = Math.round(a) - Math.round(b); return `<div><span>${label}</span><b>${nf(a)} ${u}</b><em class="${d > 0 ? 'up' : ''}">${d > 0 ? `▲ ${nf(d)} de plus` : d < 0 ? `▼ ${nf(-d)} de moins` : 'pareil'}</em></div>`; };
+  return `<p class="soft">Tes quatre dernières semaines, face aux quatre d’avant.</p><div class="cmp">${row('Séances', now.n, before.n, '')}${row('Temps', now.min, before.min, 'min')}${row('Distance', now.km, before.km, 'km')}${row('Puissance moyenne', now.watts, before.watts, 'W')}</div>`;
+}
 const pages = {
   accueil() {
     const s = suggest(rides), wk = weeks(rides, 1)[0], free = connected() || bikeState === 'lost';
     view.innerHTML = `${free ? `<section class="band now"><h2>En direct du vélo</h2><div class="stats" id="now">${nowHtml()}</div><div class="launch"><button class="go" id="start"><span>Commencer<small>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} min</small></span></button><button id="free">Rouler librement</button></div><p class="soft">${bikeState === 'silent' ? 'Le vélo est connecté mais n’envoie rien. Pédale quelques secondes ; si rien ne vient, va dans Réglages et copie le rapport.' : 'L’écran du vélo s’éteint, c’est normal : tout s’affiche ici.'}</p></section>` : ''}<section class="band hero"><div><div class="txt"><h1>${esc(s.workout.name)}, ${Math.round(s.workout.secs / 60)} minutes</h1><p>${s.why}</p>${profileSvg(s.workout)}
       <div class="row">${free ? '' : `<button class="go" id="connect" ${bikeState === 'connecting' ? 'disabled' : ''}>Connecter le vélo</button>${DEMO ? '' : '<a class="btn" href="?demo">Voir la démo</a>'}`}</div><p class="state" id="state" role="status">${esc(stateText())}</p></div><div class="art">${borne(wk.min, profile.goal)}</div></div></section>
       ${!navigator.bluetooth && !DEMO ? `<section class="band" style="padding-bottom:0"><div class="note"><h3>Ce navigateur ne sait pas se connecter au vélo</h3><p>${/iPhone|iPad/.test(navigator.userAgent) ? 'Sur iPhone et iPad, installe l’appli gratuite Bluefy depuis l’App Store, puis ouvre cette même adresse dedans.' : 'Ouvre cette page avec Google Chrome ou Microsoft Edge, sur un téléphone Android ou un ordinateur.'}</p></div></section>` : ''}
-      <section class="band"><h2>${rides.length ? 'Dernières séances' : 'Comment ça marche'}</h2>${rides.length ? `<p class="soft saved">${rides.length} séance${rides.length > 1 ? 's' : ''} gardée${rides.length > 1 ? 's' : ''}. <span class="copyline">${copyLine()}</span></p>${rideItems([...rides].reverse().slice(0, 4))}` : `<div class="two"><p><b>Avant de commencer.</b> Ferme Kinomap ou toute autre appli de vélo : la console ne parle qu’à une appli à la fois. Donne quelques coups de pédale pour l’allumer.</p><p><b>Ensuite.</b> Appuie sur « Connecter le vélo », choisis-le dans la liste, puis roule. L’appli enregistre tout et se met en pause quand tu ne pédales plus. Après cinq minutes d’arrêt, elle enregistre la séance toute seule.</p></div>`}</section>`;
+      <section class="band"><h2>${rides.length ? 'Dernières séances' : 'Comment ça marche'}</h2>${rides.length ? `<p class="soft saved">${rides.length} séance${rides.length > 1 ? 's' : ''} gardée${rides.length > 1 ? 's' : ''}. <span class="copyline">${copyLine()}</span></p>${rideItems([...rides].reverse().slice(0, 4))}<p style="margin-top:18px"><a class="btn" href="#progres">Voir tout l’historique</a></p>` : `<div class="two"><p><b>Avant de commencer.</b> Ferme Kinomap ou toute autre appli de vélo : la console ne parle qu’à une appli à la fois. Donne quelques coups de pédale pour l’allumer.</p><p><b>Ensuite.</b> Appuie sur « Connecter le vélo », choisis-le dans la liste, puis roule. L’appli enregistre tout et se met en pause quand tu ne pédales plus. Après cinq minutes d’arrêt, elle enregistre la séance toute seule.</p></div>`}</section>`;
     $('#connect')?.addEventListener('click', connect); $('#start')?.addEventListener('click', () => begin(s.workout)); $('#free')?.addEventListener('click', () => begin(null));
   },
   seances() {
@@ -121,14 +142,14 @@ const pages = {
     view.querySelectorAll('[data-w]').forEach(b => b.onclick = () => detail(byId(b.dataset.w)));
   },
   progres() {
-    if (!rides.length) { view.innerHTML = '<section class="band"><h1>Progrès</h1><p style="margin-top:12px">Tes courbes apparaîtront après ta première séance.</p></section>'; return; }
+    if (!rides.length) { view.innerHTML = '<section class="band"><h1>Historique</h1><p style="margin-top:12px">Tes séances et tes progrès apparaîtront ici après ta première sortie.</p></section>'; return; }
     const ws = weeks(rides), f = fitness(rides), now = f.at(-1), young = f.length < 28, top = s => rides.reduce((m, r) => Math.max(m, r.sum.best?.[s] || 0), 0) || null, c = f.slice(-90);
     const ago = f.at(-29)?.base, up = now.base - (ago ?? 0);
-    view.innerHTML = `<section class="band"><h1>${young ? 'Tes premières semaines' : up > 1 ? 'Ta forme monte' : up < -1 ? 'Ta forme baisse un peu' : 'Ta forme est stable'}</h1><p class="soft" style="margin:10px 0 26px">${young ? 'Il faut environ quatre semaines de séances pour que la forme de fond devienne parlante.' : `${up > 1 ? 'Tu tiens mieux l’effort qu’il y a quatre semaines.' : up < -1 ? 'Tu as un peu moins roulé ces dernières semaines. Ça revient vite.' : 'Tu gardes ton niveau d’il y a quatre semaines.'} ${now.fresh < -8 ? 'Tu es fatigué en ce moment, pense à récupérer.' : now.fresh > 5 ? 'Tu es bien reposé.' : 'Fatigue et repos s’équilibrent.'}`}</p>
-      ${statCells([['Séances', rides.length], ['Kilomètres', rides.reduce((s, r) => s + r.sum.km, 0), 'km'], ['Heures', rides.reduce((s, r) => s + r.sum.secs, 0) / 3600, 'h', 1], ['Meilleure minute', top(60), 'W'], ['Meilleures 5 minutes', top(300), 'W'], ['Meilleures 20 minutes', top(1200), 'W']])}</section>
-      <section class="band" style="padding-top:0"><div class="two"><figure id="cw"></figure><div><figure id="cf"></figure><p class="soft"><small>Trait plein : forme de fond, ce que tu as construit en six semaines. Pointillé : fatigue des sept derniers jours.</small></p></div></div>
-      <details><summary>Voir les semaines en tableau</summary><div class="scroll"><table><tr><th>Semaine du</th><th>Séances</th><th>Minutes</th><th>Km</th></tr>${[...ws].reverse().map(w => `<tr><td>${date(w.start, { day: 'numeric', month: 'short' })}</td><td>${w.n}</td><td>${w.min}</td><td>${nf(w.km, 1)}</td></tr>`).join('')}</table></div></details></section>
-      <section class="band" style="padding-top:0"><h2>Toutes les séances</h2>${rideItems([...rides].reverse())}</section>`;
+    view.innerHTML = `<section class="band"><h1>Historique</h1><p class="soft saved" style="margin-block:8px 22px">${rides.length} séance${rides.length > 1 ? 's' : ''} gardée${rides.length > 1 ? 's' : ''}. <span class="copyline">${copyLine()}</span></p><div class="two hist"><div id="month"></div>
+      <div><h2>${young ? 'Tes premières semaines' : up > 1 ? 'Ta forme monte' : up < -1 ? 'Ta forme baisse un peu' : 'Ta forme est stable'}</h2><p style="margin-bottom:18px">${young ? 'Il faut environ quatre semaines de séances pour que la forme de fond devienne parlante.' : `${up > 1 ? 'Tu tiens mieux l’effort qu’il y a quatre semaines.' : up < -1 ? 'Tu as un peu moins roulé ces dernières semaines. Ça revient vite.' : 'Tu gardes ton niveau d’il y a quatre semaines.'} ${now.fresh < -8 ? 'Tu es fatigué en ce moment, pense à récupérer.' : now.fresh > 5 ? 'Tu es bien reposé.' : 'Fatigue et repos s’équilibrent.'}`}</p>${compareHtml()}<figure id="cw" style="margin-top:28px"></figure><details><summary>Voir les semaines en tableau</summary><div class="scroll"><table><tr><th>Semaine du</th><th>Séances</th><th>Minutes</th><th>Km</th></tr>${[...ws].reverse().map(w => `<tr><td>${date(w.start, { day: 'numeric', month: 'short' })}</td><td>${w.n}</td><td>${w.min}</td><td>${nf(w.km, 1)}</td></tr>`).join('')}</table></div></details></div></div></section>
+      <section class="band" style="padding-top:0"><h2>Depuis le début</h2>${statCells([['Séances', rides.length], ['Kilomètres', rides.reduce((s, r) => s + r.sum.km, 0), 'km'], ['Heures', rides.reduce((s, r) => s + r.sum.secs, 0) / 3600, 'h', 1], ['Meilleure minute', top(60), 'W'], ['Meilleures 5 minutes', top(300), 'W'], ['Meilleures 20 minutes', top(1200), 'W']])}</section>
+      <section class="band" style="padding-top:0"><details id="fit"><summary>Voir la courbe de forme</summary><figure id="cf"></figure><p class="soft"><small>Trait plein : ce que tu as construit en six semaines. Pointillé : la fatigue des sept derniers jours.</small></p></details></section>`;
+    showMonth();
     weekChart($('#cw'), ws, profile.goal);
     lineChart($('#cf'), { title: 'Forme de fond et fatigue', zero: true, xs: c.map(d => d.day), x: t => date(t, { day: 'numeric', month: 'short' }), lines: [{ name: 'Fatigue', values: c.map(d => d.tired), color: 'var(--soft)', dash: 1 }, { name: 'Forme', values: c.map(d => d.base), color: 'var(--data)' }] });
   },

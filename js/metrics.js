@@ -75,3 +75,13 @@ export function weeks(rides, n = 10, now = Date.now()) {
     out.push({ start: a, min: Math.round(rs.reduce((s, r) => s + r.sum.secs, 0) / 60), km: rs.reduce((s, r) => s + r.sum.km, 0), n: rs.length }); }
   return out;
 }
+// Totaux entre deux dates, puissance moyenne pondérée par la durée.
+export function span(rides, from, to) {
+  const rs = rides.filter(r => r.start >= from && r.start < to), secs = rs.reduce((a, r) => a + r.sum.secs, 0), pw = rs.filter(r => r.sum.avgW), ps = pw.reduce((a, r) => a + r.sum.secs, 0);
+  return { rides: rs, n: rs.length, min: Math.round(secs / 60), km: rs.reduce((a, r) => a + r.sum.km, 0), watts: ps ? Math.round(pw.reduce((a, r) => a + r.sum.avgW * r.sum.secs, 0) / ps) : null };
+}
+// Les quatre dernières semaines, aujourd'hui compris, face aux quatre d'avant.
+export function compare(rides, now = Date.now()) {
+  const at = n => { const d = new Date(now); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + n); return d.getTime(); };
+  return { now: span(rides, at(-27), at(1)), before: span(rides, at(-55), at(-27)) };
+}
